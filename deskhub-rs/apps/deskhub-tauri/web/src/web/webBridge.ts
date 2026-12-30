@@ -175,7 +175,7 @@ export async function probeWebServerAuthStatus(): Promise<WebAuthStatus | null> 
     return {
       authenticated: data.authenticated,
       hasPassword: Boolean(data.hasPassword),
-      version: typeof data.version === "string" ? data.version : "2.0.0",
+      version: typeof data.version === "string" ? data.version : "2.0.1",
     };
   } catch {
     return null;

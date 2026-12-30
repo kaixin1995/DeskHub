@@ -2551,9 +2551,9 @@ const MainDesktopApp: React.FC = () => {
             </span>
             <span
               className="hidden md:inline-flex items-center px-1.5 py-px rounded-full text-[9.5px] font-mono ku-chip opacity-80"
-              title={`DeskHub v${runtimeInfo?.appVersion ?? "2.0.0"}`}
+              title={`DeskHub v${runtimeInfo?.appVersion ?? "2.0.1"}`}
             >
-              v{runtimeInfo?.appVersion ?? "2.0.0"}
+              v{runtimeInfo?.appVersion ?? "2.0.1"}
             </span>
             {isWebBrowserMode() && (
               <span

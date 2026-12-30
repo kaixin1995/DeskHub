@@ -137,7 +137,7 @@ const state: {
   }>;
 } = {
   runtimeInfo: {
-    appVersion: "2.0.0",
+    appVersion: "2.0.1",
     rdpEngineName: "FreeRDP 3.x Native (Win64)",
     rdpIsRealEngine: true,
     krpCloudDisabled: true,

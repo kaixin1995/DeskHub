@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-agent"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "arboard",
  "deskhub-relay",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-ai"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "deskhub-ssh",
@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-domain"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "serde",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-import-export"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-krp"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-rdp"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-relay"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-runtime"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "arboard",
  "bytes",
@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-ssh"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "bytes",
  "deskhub-domain",
@@ -1188,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-storage"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1210,7 +1210,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-tauri"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1240,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-web"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "deskhub-win32"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",

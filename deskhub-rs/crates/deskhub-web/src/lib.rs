@@ -989,7 +989,7 @@ mod tests {
             .unwrap();
         assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
 
-        // 5. 携带 Cookie + CSRF 头成功调用 RPC 并拿到 v2.0.0
+        // 5. 携带 Cookie + CSRF 头成功调用 RPC 并拿到当前编译版本号
         let rpc_ok = client
             .post(format!("{base}/api/rpc/get_runtime_info"))
             .header(header::COOKIE, &cookie_kv)
@@ -1000,7 +1000,7 @@ mod tests {
             .unwrap();
         assert_eq!(rpc_ok.status(), StatusCode::OK);
         let info: Value = rpc_ok.json().await.unwrap();
-        assert_eq!(info["appVersion"], "2.0.0");
+        assert_eq!(info["appVersion"], env!("CARGO_PKG_VERSION"));
 
         // 6. KRP proxy 无活跃 KRP 端口时返回 503（零 SSRF）
         let krp_unavail = client
