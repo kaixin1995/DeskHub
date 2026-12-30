@@ -1,4 +1,7 @@
 #include "freerdp_bridge.h"
+#ifdef _WIN32
+#include "win_cliprdr.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -92,6 +95,9 @@ typedef struct DhRdpContext {
     DhRdpSession* owner;
     DispClientContext* disp;
     CliprdrClientContext* cliprdr;
+#ifdef _WIN32
+    DhWinCliprdr* win_clip;
+#endif
 } DhRdpContext;
 
 struct DhRdpSession {
@@ -123,7 +129,9 @@ struct DhRdpSession {
     uint32_t pending_resize_desktop_scale;
     uint32_t pending_resize_device_scale;
     BOOL pending_clip_announce;
-    uint32_t local_clip_kind; /* 0=none, 1=CF_UNICODETEXT, 2=CF_DIB */
+    uint32_t local_clip_kind; /* 0=none, 1=CF_UNICODETEXT, 2=CF_DIB, 3=native_announce */
+    char* local_clip_utf8;
+    size_t local_clip_utf8_len;
     uint8_t* local_clip_utf16;
     uint32_t local_clip_utf16_len;
     uint8_t* local_clip_dib;
@@ -202,6 +210,50 @@ static void dh_process_pending_commands(DhRdpSession* session, freerdp* instance
         }
     }
 
+#ifdef _WIN32
+    if (dh->win_clip) {
+        BOOL do_clip = FALSE;
+        uint32_t kind = 0;
+        char* utf8_copy = NULL;
+        size_t utf8_len = 0;
+        uint8_t* dib_copy = NULL;
+        uint32_t dib_len = 0;
+
+        EnterCriticalSection(&session->clip_lock);
+        if (session->pending_clip_announce) {
+            do_clip = TRUE;
+            kind = session->local_clip_kind;
+            session->pending_clip_announce = FALSE;
+            if (kind == 1 && session->local_clip_utf8 && session->local_clip_utf8_len > 0) {
+                utf8_len = session->local_clip_utf8_len;
+                utf8_copy = (char*)malloc(utf8_len + 1);
+                if (utf8_copy) {
+                    memcpy(utf8_copy, session->local_clip_utf8, utf8_len);
+                    utf8_copy[utf8_len] = '\0';
+                }
+            } else if (kind == 2 && session->local_clip_dib && session->local_clip_dib_len > 0) {
+                dib_len = session->local_clip_dib_len;
+                dib_copy = (uint8_t*)malloc(dib_len);
+                if (dib_copy) {
+                    memcpy(dib_copy, session->local_clip_dib, dib_len);
+                }
+            }
+        }
+        LeaveCriticalSection(&session->clip_lock);
+
+        if (do_clip) {
+            if (kind == 1 && utf8_copy) {
+                (void)dh_winclip_push_text(dh->win_clip, utf8_copy, utf8_len);
+            } else if (kind == 2 && dib_copy) {
+                (void)dh_winclip_push_dib(dh->win_clip, dib_copy, dib_len);
+            } else if (kind == 3) {
+                dh_winclip_announce_local(dh->win_clip);
+            }
+        }
+        free(utf8_copy);
+        free(dib_copy);
+    }
+#else
     if (dh->cliprdr && dh->cliprdr->ClientFormatList) {
         BOOL do_clip = FALSE;
         uint32_t kind = 0;
@@ -225,12 +277,14 @@ static void dh_process_pending_commands(DhRdpSession* session, freerdp* instance
             (void)dh->cliprdr->ClientFormatList(dh->cliprdr, &list);
         }
     }
+#endif
 }
 
 /* ============================================================================
  * CLIPRDR 双向文本剪贴板通道
  * ============================================================================ */
 
+#ifndef _WIN32
 static UINT dh_clip_send_capabilities(CliprdrClientContext* cliprdr) {
     CLIPRDR_CAPABILITIES caps;
     CLIPRDR_GENERAL_CAPABILITY_SET general;
@@ -445,6 +499,7 @@ static void dh_clip_attach(DhRdpContext* dh, CliprdrClientContext* cliprdr) {
     cliprdr->ServerFormatDataRequest = dh_clip_server_format_data_request;
     cliprdr->ServerFormatDataResponse = dh_clip_server_format_data_response;
 }
+#endif /* !_WIN32 */
 
 /* ============================================================================
  * GDI 脏矩形回调与通道订阅
@@ -579,7 +634,16 @@ static void dh_on_channel_connected(void* context, const ChannelConnectedEventAr
             SetEvent(dh->owner->cmd_event);
         }
     } else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
+#ifdef _WIN32
+        if (dh->win_clip) {
+            dh_winclip_destroy(dh->win_clip);
+            dh->win_clip = NULL;
+        }
+        dh->cliprdr = (CliprdrClientContext*)e->pInterface;
+        dh->win_clip = dh_winclip_create(dh->cliprdr);
+#else
         dh_clip_attach(dh, (CliprdrClientContext*)e->pInterface);
+#endif
         if (dh->owner && dh->owner->cmd_event) {
             SetEvent(dh->owner->cmd_event);
         }
@@ -597,6 +661,12 @@ static void dh_on_channel_disconnected(void* context, const ChannelDisconnectedE
     } else if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0) {
         dh->disp = NULL;
     } else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
+#ifdef _WIN32
+        if (dh->win_clip) {
+            dh_winclip_destroy(dh->win_clip);
+            dh->win_clip = NULL;
+        }
+#endif
         dh->cliprdr = NULL;
     }
 }
@@ -681,6 +751,12 @@ static void dh_post_disconnect(freerdp* instance) {
     PubSub_UnsubscribeChannelConnected(ctx->pubSub, dh_on_channel_connected);
     PubSub_UnsubscribeChannelDisconnected(ctx->pubSub, dh_on_channel_disconnected);
 
+#ifdef _WIN32
+    if (dh->win_clip) {
+        dh_winclip_destroy(dh->win_clip);
+        dh->win_clip = NULL;
+    }
+#endif
     dh->disp = NULL;
     dh->cliprdr = NULL;
     if (dh->owner) {
@@ -993,6 +1069,9 @@ int32_t dh_rdp_run_blocking(DhRdpSession* session, const DhRdpConfig* config) {
 
     /* 设备重定向：剪贴板、驱动器、打印机、智能卡、音频三模式、麦克风 */
     freerdp_settings_set_bool(s, FreeRDP_RedirectClipboard, config->redirect_clipboard ? TRUE : FALSE);
+    if (config->redirect_clipboard) {
+        freerdp_settings_set_uint32(s, FreeRDP_ClipboardFeatureMask, CLIPRDR_FLAG_DEFAULT_MASK);
+    }
     BOOL any_device = (config->redirect_drives || config->redirect_printers || config->redirect_smartcards) ? TRUE : FALSE;
     freerdp_settings_set_bool(s, FreeRDP_DeviceRedirection, any_device);
     freerdp_settings_set_bool(s, FreeRDP_RedirectDrives, config->redirect_drives ? TRUE : FALSE);
@@ -1154,6 +1233,11 @@ void dh_rdp_destroy(DhRdpSession* session) {
     if (!session) return;
     dh_rdp_request_disconnect(session);
     EnterCriticalSection(&session->clip_lock);
+    if (session->local_clip_utf8) {
+        free(session->local_clip_utf8);
+        session->local_clip_utf8 = NULL;
+        session->local_clip_utf8_len = 0;
+    }
     if (session->local_clip_utf16) {
         free(session->local_clip_utf16);
         session->local_clip_utf16 = NULL;
@@ -1188,19 +1272,43 @@ int32_t dh_rdp_set_clipboard_text(DhRdpSession* session, const char* utf8_text, 
     if (wlen <= 0) return -2;
     uint32_t byte_len = (uint32_t)((wlen + 1) * sizeof(WCHAR));
     uint8_t* wbuf = (uint8_t*)calloc(1, byte_len);
-    if (!wbuf) return -3;
+    char* u8buf = (char*)malloc(len + 1);
+    if (!wbuf || !u8buf) {
+        free(wbuf);
+        free(u8buf);
+        return -3;
+    }
     MultiByteToWideChar(CP_UTF8, 0, utf8_text, (int)len, (WCHAR*)wbuf, wlen);
+    memcpy(u8buf, utf8_text, len);
+    u8buf[len] = '\0';
 
     EnterCriticalSection(&session->clip_lock);
+    if (session->local_clip_utf8) {
+        free(session->local_clip_utf8);
+    }
     if (session->local_clip_utf16) {
         free(session->local_clip_utf16);
     }
+    session->local_clip_utf8 = u8buf;
+    session->local_clip_utf8_len = len;
     session->local_clip_utf16 = wbuf;
     session->local_clip_utf16_len = byte_len;
     session->local_clip_kind = 1;
     session->pending_clip_announce = TRUE;
     LeaveCriticalSection(&session->clip_lock);
 
+    if (session->cmd_event) {
+        SetEvent(session->cmd_event);
+    }
+    return 0;
+}
+
+int32_t dh_rdp_sync_local_clipboard(DhRdpSession* session) {
+    if (!session || !InterlockedCompareExchange(&session->connected, 0, 0)) return -1;
+    EnterCriticalSection(&session->clip_lock);
+    session->local_clip_kind = 3;
+    session->pending_clip_announce = TRUE;
+    LeaveCriticalSection(&session->clip_lock);
     if (session->cmd_event) {
         SetEvent(session->cmd_event);
     }

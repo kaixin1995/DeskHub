@@ -5,6 +5,8 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_freerdp3)");
     println!("cargo:rerun-if-changed=csrc/freerdp_bridge.h");
     println!("cargo:rerun-if-changed=csrc/freerdp_bridge.c");
+    println!("cargo:rerun-if-changed=csrc/win_cliprdr.h");
+    println!("cargo:rerun-if-changed=csrc/win_cliprdr.c");
     println!("cargo:rerun-if-env-changed=VCPKG_ROOT");
     println!("cargo:rerun-if-env-changed=DESKHUB_FREERDP_PREFIX");
 
@@ -68,6 +70,9 @@ fn main() {
 
     let mut build = cc::Build::new();
     build.file("csrc/freerdp_bridge.c");
+    if env::var("CARGO_CFG_WINDOWS").is_ok() {
+        build.file("csrc/win_cliprdr.c");
+    }
     build.include("csrc");
     build.include(&inc_root);
     if inc_freerdp3.exists() {
@@ -134,6 +139,8 @@ fn main() {
                 "gdi32",
                 "shell32",
                 "ole32",
+                "oleaut32",
+                "uuid",
                 "winspool",
                 "bcrypt",
                 "iphlpapi",
@@ -151,7 +158,9 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=freerdp-client3");
         println!("cargo:rustc-link-lib=dylib=winpr3");
         if env::var("CARGO_CFG_WINDOWS").is_ok() {
-            println!("cargo:rustc-link-lib=dylib=ws2_32");
+            for sys in ["ws2_32", "user32", "shell32", "ole32", "oleaut32", "uuid"] {
+                println!("cargo:rustc-link-lib=dylib={sys}");
+            }
         }
         let bin_dir = prefix.join("bin");
         println!("cargo:rustc-env=DESKHUB_FREERDP_BIN_DIR={}", bin_dir.display());

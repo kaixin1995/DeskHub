@@ -2988,42 +2988,25 @@ impl DeskHubRuntime {
             .cloned()
             .ok_or(RuntimeError::SessionNotFound(session_id))?;
 
-        let mut cb = arboard::Clipboard::new().map_err(|e| RuntimeError::Clipboard(e.to_string()))?;
-
-        // 1. 优先尝试同步文本剪贴板
-        if let Ok(text) = cb.get_text()
-            && !text.is_empty()
+        #[cfg(target_os = "windows")]
         {
-            let digest = deskhub_krp::ClipboardLoopGuard::hash_text(&text);
-            if only_if_changed
-                && self
-                    .last_rdp_clipboard
-                    .lock()
-                    .get(&session_id)
-                    .is_some_and(|prev| prev == &digest)
-            {
-                return Ok("unchanged".to_string());
-            }
-            handle.set_clipboard_text(&text)?;
-            self.last_rdp_clipboard.lock().insert(session_id, digest);
-            return Ok("text".to_string());
+            // Windows 原生 CLIPRDR 引擎基于 AddClipboardFormatListener + WM_RENDERFORMAT +
+            // OLE IDataObject/IStream 全自动双向同步文本、图片、富文本及文件/文件夹；
+            // 内部自动检测剪贴板归属，绝不覆盖远端刚复制的内容。
+            let _ = only_if_changed;
+            handle.sync_local_clipboard()?;
+            Ok("native".to_string())
         }
 
-        // 2. 非文本时尝试同步图片剪贴板（CF_DIB 32bpp，无缝支持截图/微信/浏览器复制图片）
-        if let Ok(img) = cb.get_image()
-            && img.width > 0
-            && img.height > 0
-            && img.width <= 8192
-            && img.height <= 8192
+        #[cfg(not(target_os = "windows"))]
         {
-            let w = img.width as u32;
-            let h = img.height as u32;
-            let expected = (w as usize)
-                .checked_mul(h as usize)
-                .and_then(|n| n.checked_mul(4))
-                .unwrap_or(usize::MAX);
-            if expected <= 60 * 1024 * 1024 && img.bytes.len() == expected {
-                let digest = deskhub_krp::ClipboardLoopGuard::hash_rgba(w, h, &img.bytes);
+            let mut cb = arboard::Clipboard::new().map_err(|e| RuntimeError::Clipboard(e.to_string()))?;
+
+            // 1. 优先尝试同步文本剪贴板
+            if let Ok(text) = cb.get_text()
+                && !text.is_empty()
+            {
+                let digest = deskhub_krp::ClipboardLoopGuard::hash_text(&text);
                 if only_if_changed
                     && self
                         .last_rdp_clipboard
@@ -3033,14 +3016,44 @@ impl DeskHubRuntime {
                 {
                     return Ok("unchanged".to_string());
                 }
-                handle.set_clipboard_rgba(w, h, &img.bytes)?;
+                handle.set_clipboard_text(&text)?;
                 self.last_rdp_clipboard.lock().insert(session_id, digest);
-                return Ok("image".to_string());
+                return Ok("text".to_string());
             }
-        }
 
-        // 3. 剪贴板为空或为文件/自定义格式时安静跳过，绝不弹出英文 arboard 报错
-        Ok("empty".to_string())
+            // 2. 非文本时尝试同步图片剪贴板（CF_DIB 32bpp，无缝支持截图/微信/浏览器复制图片）
+            if let Ok(img) = cb.get_image()
+                && img.width > 0
+                && img.height > 0
+                && img.width <= 8192
+                && img.height <= 8192
+            {
+                let w = img.width as u32;
+                let h = img.height as u32;
+                let expected = (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .unwrap_or(usize::MAX);
+                if expected <= 60 * 1024 * 1024 && img.bytes.len() == expected {
+                    let digest = deskhub_krp::ClipboardLoopGuard::hash_rgba(w, h, &img.bytes);
+                    if only_if_changed
+                        && self
+                            .last_rdp_clipboard
+                            .lock()
+                            .get(&session_id)
+                            .is_some_and(|prev| prev == &digest)
+                    {
+                        return Ok("unchanged".to_string());
+                    }
+                    handle.set_clipboard_rgba(w, h, &img.bytes)?;
+                    self.last_rdp_clipboard.lock().insert(session_id, digest);
+                    return Ok("image".to_string());
+                }
+            }
+
+            // 3. 剪贴板为空或为文件/自定义格式时安静跳过，绝不弹出英文 arboard 报错
+            Ok("empty".to_string())
+        }
     }
 
     /// 浏览器 Web 模式专用：将浏览器剪贴板文本直接注入远端 RDP 会话。

@@ -258,6 +258,7 @@ mod real_freerdp {
             dib_data: *const u8,
             len: usize,
         ) -> i32;
+        fn dh_rdp_sync_local_clipboard(session: *mut DhRdpSessionOpaque) -> i32;
         fn dh_rdp_request_resize(
             session: *mut DhRdpSessionOpaque,
             width: u32,
@@ -540,6 +541,15 @@ mod real_freerdp {
                 return Err(RdpError::NotConnected);
             };
             let rc = unsafe { dh_rdp_set_clipboard_dib(ptr.0, dib.as_ptr(), dib.len()) };
+            if rc == 0 { Ok(()) } else { Err(RdpError::NotConnected) }
+        }
+
+        fn sync_local_clipboard(&self) -> Result<(), RdpError> {
+            let guard = self.raw.read();
+            let Some(ptr) = guard.as_ref() else {
+                return Err(RdpError::NotConnected);
+            };
+            let rc = unsafe { dh_rdp_sync_local_clipboard(ptr.0) };
             if rc == 0 { Ok(()) } else { Err(RdpError::NotConnected) }
         }
 
@@ -962,5 +972,54 @@ mod tests {
                 && !final_msg.contains("A configuration error prevented"),
             "FreeRDP PreConnect/LoadChannels failed unexpectedly: {final_msg}"
         );
+    }
+
+    #[cfg(has_freerdp3)]
+    #[test]
+    fn freerdp3_rapid_connect_disconnect_and_clipboard_sync_never_deadlock() {
+        let backend = default_rdp_backend();
+        for _ in 0..8 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let acceptor = std::thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    drop(stream);
+                }
+            });
+            let sink = Arc::new(TestRdpSink {
+                events: Mutex::new(Vec::new()),
+            });
+            let handle = backend
+                .connect(
+                    RdpConnectConfig {
+                        session_id: Uuid::new_v4(),
+                        title: "cliprdr-lifecycle".into(),
+                        host: "127.0.0.1".into(),
+                        port,
+                        username: Some("tester".into()),
+                        domain: None,
+                        password: Some("dummy".into()),
+                        width: 1280,
+                        height: 720,
+                        settings: deskhub_domain::ServerSettings {
+                            redirect_clipboard: true,
+                            ..Default::default()
+                        },
+                        gateway_hostname: None,
+                        gateway_port: 443,
+                        gateway_username: None,
+                        gateway_domain: None,
+                        gateway_password: None,
+                        ignore_certificate: true,
+                    },
+                    sink,
+                )
+                .expect("spawn FreeRDP session");
+            let _ = handle.sync_local_clipboard();
+            handle.disconnect();
+            // Wake acceptor if disconnect() aborted before FreeRDP opened the loopback TCP socket.
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+            let _ = acceptor.join();
+        }
     }
 }

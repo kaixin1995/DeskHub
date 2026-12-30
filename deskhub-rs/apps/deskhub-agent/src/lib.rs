@@ -20,7 +20,7 @@ mod e2e_tests {
     use deskhub_relay::{RelayConfig, start_relay};
     use kuku_proto::KrpInputPacket;
     use kuku_remote::{
-        KrpRemoteClient, register_trusted_self_hosted_ws_urls,
+        KrpRemoteClient, RemoteHostBackend, register_trusted_self_hosted_ws_urls,
         smart_connect_self_hosted_peer_with_mode,
     };
 
@@ -81,11 +81,11 @@ mod e2e_tests {
             assert!(modes.current.0 >= 640 && modes.current.1 >= 480);
             assert!(!modes.modes.is_empty());
 
-            // Subscribe to real Windows screen capture stream and verify live video frame delivery!
+            // Subscribe with exact LAN preset used by DeskHub KrpManager (Original 60fps + H264AnnexB)
             client
                 .subscribe_stream_with_codecs(
                     &first.id,
-                    30,
+                    60,
                     vec![
                         kuku_proto::VideoFrameCodec::H264AnnexB,
                         kuku_proto::VideoFrameCodec::ZlibRgb565,
@@ -95,6 +95,17 @@ mod e2e_tests {
                 )
                 .await
                 .expect("subscribe stream");
+            let _ = client
+                .set_stream_quality_full(
+                    &first.id,
+                    kuku_proto::StreamQualityPreset::Original,
+                    Some(60),
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                )
+                .await;
 
             let frame_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             let mut got_seq = None;
@@ -108,6 +119,41 @@ mod e2e_tests {
             assert!(
                 got_seq.is_some(),
                 "expected live video frame from Windows DXGI/GDI capture pipeline within 5s"
+            );
+            // Verify wire packet delivered to frame_ws is a valid H.264 Annex-B IDR OR full RGBA frame
+            if client.frames.has_h264_frames() {
+                let (parts, hseq, _) = client.frames.next_magic_h264_parts(0);
+                let (hdr, payload) = parts.expect("H264 ring must produce header+payload");
+                assert_eq!(hdr.len(), 20);
+                assert_eq!(
+                    u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]),
+                    kuku_remote::LIVE_H264_PACKET_MAGIC
+                );
+                assert!(hseq > 0 && payload.len() >= 16, "H264 payload must be non-empty");
+            } else {
+                let raw_pkt = client.frames.encode_live_packet(0);
+                assert!(raw_pkt.len() > 12, "RGBA fallback packet must contain pixel data");
+            }
+            // Verify captured RGBA frame is valid (non-zero dimensions, opaque alpha, non-empty buffer)
+            let cap = rt
+                .backend()
+                .latest_rgba_frame(&first.id)
+                .expect("capture hub must hold a seeded RGBA frame after stream delivery");
+            assert!(cap.0 >= 16 && cap.1 >= 16);
+            assert_eq!(cap.4.len(), (cap.0 as usize) * (cap.1 as usize) * 4);
+            assert_eq!(cap.4[3], 255, "captured RGBA alpha must be opaque 0xFF");
+            // Verify the seeded frame is genuinely captured from the live desktop (not DXGI's blank zero surface!)
+            let non_black_samples = cap
+                .4
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .step_by(64)
+                .filter(|px| px[0] > 4 || px[1] > 4 || px[2] > 4)
+                .count();
+            assert!(
+                non_black_samples > 0,
+                "captured Windows frame is 100% solid black — DXGI LastPresentTime==0 blank-surface guard failed!"
             );
         }
 

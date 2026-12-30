@@ -125,7 +125,9 @@ export const RdpWorkbench: React.FC<Props> = ({
         sessionId: tab.id,
         onlyIfChanged: false,
       });
-      if (kind === "image") {
+      if (kind === "native") {
+        onNotify?.("已触发 Windows 原生双向剪贴板同步（支持文本、图片、富文本及文件）");
+      } else if (kind === "image") {
         onNotify?.("已同步本地图片剪贴板到远端 Windows (CF_DIB)");
       } else if (kind === "text") {
         onNotify?.("已同步本地文本剪贴板到远端 Windows");

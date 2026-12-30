@@ -93,6 +93,7 @@ int32_t dh_rdp_send_key(DhRdpSession* session, uint16_t flags, uint16_t scancode
 int32_t dh_rdp_send_unicode(DhRdpSession* session, uint16_t flags, uint16_t codepoint);
 int32_t dh_rdp_set_clipboard_text(DhRdpSession* session, const char* utf8_text, size_t len);
 int32_t dh_rdp_set_clipboard_dib(DhRdpSession* session, const uint8_t* dib_data, size_t len);
+int32_t dh_rdp_sync_local_clipboard(DhRdpSession* session);
 int32_t dh_rdp_request_resize(
     DhRdpSession* session,
     uint32_t width,

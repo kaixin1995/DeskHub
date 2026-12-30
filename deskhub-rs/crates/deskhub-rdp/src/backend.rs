@@ -124,6 +124,10 @@ pub trait RdpSessionHandle: Send + Sync {
     fn set_clipboard_rgba(&self, _width: u32, _height: u32, _rgba: &[u8]) -> Result<(), RdpError> {
         Ok(())
     }
+    /// 触发原生 OS 剪贴板向远端通告（若当前本机剪贴板由本 RDP 会话持有则安全跳过，支持文本/图片/富文本/文件）。
+    fn sync_local_clipboard(&self) -> Result<(), RdpError> {
+        Ok(())
+    }
     fn request_resize(&self, width: u32, height: u32, desktop_scale: u32) -> Result<(), RdpError>;
     /// 抓取当前完整桌面 RGBA8888 缓冲（供独立拆分窗口零黑屏首帧重绘与截图共用）。
     fn capture_rgba(&self) -> Result<(u32, u32, Vec<u8>), RdpError>;

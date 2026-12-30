@@ -30,6 +30,7 @@ import {
 import {
   HardwareH264StreamDecoder,
   LIVE_H264_PACKET_MAGIC,
+  LIVE_TILE_PATCH_MAGIC,
   probeWebCodecsH264,
   reconstructYuv444RgbaCpu,
   type DualYuv444Planes,
@@ -729,31 +730,12 @@ export const KrpStageCanvas: React.FC<Props> = ({
         h: targetH,
         at: performance.now(),
       };
-      try {
-        await invoke<string>("krp_set_display_resolution", {
-          sessionId,
-          targetId: activeTargetId,
-          width: targetW,
-          height: targetH,
-          hiDpi: dpr > 1.35 ? true : null,
-          permanent: false,
-          scalePercent: null,
-        });
-        if (cancelled) return;
-        fitErrorNotifiedRef.current = null;
-        decoderRef.current?.resetForResubscribe();
-        requestKeyframeNow();
-        void invoke<KrpTargetView[]>("krp_refresh_targets", { sessionId })
-          .then((fresh) => {
-            if (!cancelled && fresh.length > 0) setTargets(fresh);
-          })
-          .catch(() => {});
-        if (controlOpenRef.current) {
-          void loadDisplayModes(activeTargetId);
-        }
-      } catch (err) {
-        if (cancelled) return;
-        // 物理显示器通常只接受 EDID 枚举模式：自动查询并回退到比例与像素最贴合的兼容分辨率，无需人工反复试错
+      const activeTarget = targets.find((t) => t.id === activeTargetId);
+      const isVirtual = Boolean(activeTarget?.isVirtual);
+
+      // 物理显示器禁止直接盲试非标准窗口像素（如 1876×996 会触发 code=-1 报错弹窗）：
+      // 先查询 EDID 兼容模式列表，择优切换；若物理屏不支持切换则静默保持原生分辨率（由舞台引擎无损缩放适配）！
+      if (!isVirtual) {
         try {
           const dm = await invoke<KrpDisplayModesView>("krp_list_display_modes", {
             sessionId,
@@ -797,20 +779,43 @@ export const KrpStageCanvas: React.FC<Props> = ({
                   if (!cancelled && fresh.length > 0) setTargets(fresh);
                 })
                 .catch(() => {});
+              if (controlOpenRef.current) {
+                void loadDisplayModes(activeTargetId);
+              }
             }
-            fitErrorNotifiedRef.current = null;
-            return;
           }
         } catch {
-          // fall through to gentle notice
+          // 物理屏不支持或驱动拒绝分辨率变更时静默留在当前原生分辨率，绝不弹窗或重置视频流！
         }
-        const msg = String(err);
-        if (fitErrorNotifiedRef.current !== activeTargetId) {
-          fitErrorNotifiedRef.current = activeTargetId;
-          onNotifyRef.current?.(
-            `当前物理屏无法直接切至 ${targetW}×${targetH}（${msg}），可在「控制中心 → 显示/虚拟屏」选择兼容分辨率或创建虚拟显示器`
-          );
+        fitErrorNotifiedRef.current = null;
+        return;
+      }
+
+      // 虚拟显示器（MttVDD）：支持任意自定义分辨率动态无缝贴合窗口/全屏
+      try {
+        await invoke<string>("krp_set_display_resolution", {
+          sessionId,
+          targetId: activeTargetId,
+          width: targetW,
+          height: targetH,
+          hiDpi: dpr > 1.35 ? true : null,
+          permanent: false,
+          scalePercent: null,
+        });
+        if (cancelled) return;
+        fitErrorNotifiedRef.current = null;
+        decoderRef.current?.resetForResubscribe();
+        requestKeyframeNow();
+        void invoke<KrpTargetView[]>("krp_refresh_targets", { sessionId })
+          .then((fresh) => {
+            if (!cancelled && fresh.length > 0) setTargets(fresh);
+          })
+          .catch(() => {});
+        if (controlOpenRef.current) {
+          void loadDisplayModes(activeTargetId);
         }
+      } catch {
+        // 虚拟屏切换瞬时繁忙时静默等待下次收敛，避免中断当前解码流
       }
     };
 
@@ -847,6 +852,7 @@ export const KrpStageCanvas: React.FC<Props> = ({
     stageSize.h,
     dpr,
     activeTargetId,
+    targets,
     sessionId,
     computeTargetFitDims,
     requestKeyframeNow,
@@ -1125,6 +1131,9 @@ export const KrpStageCanvas: React.FC<Props> = ({
     }
     let disposed = false;
     let rgbaFallbackTriggered = false;
+    let renderedFramesTotal = 0;
+    let wsOpenedAtMs = 0;
+    let zeroFrameKfRequested = false;
     let reconnectTimer: number | null = null;
     let retryCount = 0;
     const canvas = canvasRef.current;
@@ -1188,6 +1197,7 @@ export const KrpStageCanvas: React.FC<Props> = ({
               ensureCanvasSize(item.width, item.height);
               ctx.drawImage(item.frame, 0, 0, item.width, item.height);
               framesCounterRef.current += 1;
+              renderedFramesTotal += 1;
             }
           } finally {
             try {
@@ -1219,6 +1229,7 @@ export const KrpStageCanvas: React.FC<Props> = ({
               ensureCanvasSize(item.width, item.height);
               ctx.putImageData(img, 0, 0);
               framesCounterRef.current += 1;
+              renderedFramesTotal += 1;
             } catch {
               requestKeyframeNow();
             }
@@ -1263,6 +1274,8 @@ export const KrpStageCanvas: React.FC<Props> = ({
           return;
         }
         retryCount = 0;
+        wsOpenedAtMs = performance.now();
+        zeroFrameKfRequested = false;
         ws.send(JSON.stringify({ op: "auth", ticket }));
         setWsStatus("live");
         // 建连后立刻要一帧 IDR 确保 0ms 首屏出画
@@ -1321,6 +1334,11 @@ export const KrpStageCanvas: React.FC<Props> = ({
           return;
         }
 
+        // 3.5 KuKu-GFX 混合瓦片补丁包 ("KUTL")：忽略避免误走裸 RGBA 校验分支
+        if (buf.byteLength >= 8 && dv.getUint32(0, true) === LIVE_TILE_PATCH_MAGIC) {
+          return;
+        }
+
         // 4. 裸 RGBA 软帧兜底：[w(u32 LE)][h(u32 LE)][seq(u32 LE)][rgba...]
         if (visibleRef.current && ctx) {
           const w = dv.getUint32(0, true);
@@ -1331,6 +1349,7 @@ export const KrpStageCanvas: React.FC<Props> = ({
             const pixels = new Uint8ClampedArray(buf, 12, w * h * 4);
             ctx.putImageData(new ImageData(pixels, w, h), 0, 0);
             framesCounterRef.current += 1;
+            renderedFramesTotal += 1;
             sendFrameAck(seq, 1);
           }
         }
@@ -1474,6 +1493,23 @@ export const KrpStageCanvas: React.FC<Props> = ({
     const fpsTimer = window.setInterval(() => {
       setFpsNow(framesCounterRef.current);
       framesCounterRef.current = 0;
+      // 零帧自愈看门狗：连上 frame_ws 后若长时间 0 帧出画，先补要 IDR，仍无出画自动切 RGBA 软帧，杜绝永久黑屏！
+      if (
+        !disposed &&
+        visibleRef.current &&
+        sessionStateRef.current === "Connected" &&
+        renderedFramesTotal === 0 &&
+        wsOpenedAtMs > 0 &&
+        wsRef.current?.readyState === WebSocket.OPEN
+      ) {
+        const waited = performance.now() - wsOpenedAtMs;
+        if (waited >= 2200 && !zeroFrameKfRequested) {
+          zeroFrameKfRequested = true;
+          requestKeyframeNow();
+        } else if (waited >= 5200 && !rgbaFallbackTriggered) {
+          triggerRgbaFallback("硬件视频流首帧超时，已自动切换 RGBA 兼容渲染");
+        }
+      }
     }, 1000);
 
     return () => {

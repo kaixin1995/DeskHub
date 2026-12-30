@@ -45,6 +45,7 @@ struct MonitorWorkerState {
     max_height_px: AtomicU32,
     capture_cursor: AtomicBool,
     rebind_epoch: AtomicU32,
+    force_seed_epoch: AtomicU32,
 }
 
 impl MonitorWorkerState {
@@ -58,6 +59,7 @@ impl MonitorWorkerState {
             max_height_px: AtomicU32::new(0),
             capture_cursor: AtomicBool::new(false),
             rebind_epoch: AtomicU32::new(0),
+            force_seed_epoch: AtomicU32::new(1),
         })
     }
 }
@@ -90,6 +92,7 @@ impl CaptureHub {
         let workers = self.workers.lock();
         for w in workers.values() {
             w.rebind_epoch.fetch_add(1, Ordering::AcqRel);
+            w.force_seed_epoch.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -121,6 +124,7 @@ impl CaptureHub {
         let prev = w.max_height_px.swap(max_height_px, Ordering::AcqRel);
         if prev != max_height_px {
             w.rebind_epoch.fetch_add(1, Ordering::AcqRel);
+            w.force_seed_epoch.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -134,6 +138,7 @@ impl CaptureHub {
         w.target_fps
             .store(moving_fps.clamp(15, 144), Ordering::Release);
         w.last_poll_ms.store(self.elapsed_ms(), Ordering::Release);
+        w.force_seed_epoch.fetch_add(1, Ordering::AcqRel);
         self.ensure_worker_thread(target_id, &w);
     }
 
@@ -206,6 +211,8 @@ impl CaptureHub {
         let mut last_device_name = String::new();
         let mut last_dims = (0u32, 0u32);
         let mut seq_counter = state.latest_seq.load(Ordering::Acquire);
+        let mut emitted_initial = false;
+        let mut seen_seed_epoch = state.force_seed_epoch.load(Ordering::Acquire);
         let mut last_desktop_check = Instant::now();
         let mut last_desktop_name = query_active_input_desktop_name().unwrap_or_default();
 
@@ -214,6 +221,12 @@ impl CaptureHub {
             let last_poll = state.last_poll_ms.load(Ordering::Acquire);
             if last_poll == 0 || now_ms.saturating_sub(last_poll) > 4_000 {
                 break;
+            }
+
+            let cur_seed_epoch = state.force_seed_epoch.load(Ordering::Acquire);
+            if cur_seed_epoch != seen_seed_epoch {
+                seen_seed_epoch = cur_seed_epoch;
+                emitted_initial = false;
             }
 
             // Detect Winlogon / UAC Secure Desktop switches every ~250ms
@@ -226,6 +239,7 @@ impl CaptureHub {
                     let _ = bind_current_thread_to_active_input_desktop();
                     dxgi = None;
                     gdi = None;
+                    emitted_initial = false;
                     next_dxgi_retry = Instant::now() + Duration::from_millis(300);
                     state.rebind_epoch.fetch_add(1, Ordering::AcqRel);
                 }
@@ -241,6 +255,7 @@ impl CaptureHub {
             let Some(mon) = mon else {
                 dxgi = None;
                 gdi = None;
+                emitted_initial = false;
                 std::thread::sleep(Duration::from_millis(120));
                 continue;
             };
@@ -250,6 +265,7 @@ impl CaptureHub {
                 last_dims = (mon.width, mon.height);
                 dxgi = None;
                 gdi = None;
+                emitted_initial = false;
                 next_dxgi_retry = Instant::now();
                 state.rebind_epoch.fetch_add(1, Ordering::AcqRel);
             }
@@ -266,6 +282,7 @@ impl CaptureHub {
                     Some(c) => {
                         dxgi = Some(c);
                         gdi = None;
+                        emitted_initial = false;
                     }
                     None => {
                         next_dxgi_retry = Instant::now() + Duration::from_secs(2);
@@ -274,28 +291,35 @@ impl CaptureHub {
             }
 
             let mut produced: Option<(u32, u32, Vec<u8>)> = None;
-            let mut dxgi_timed_out = false;
+            let mut dxgi_idle = false;
 
             if let Some(ref mut d) = dxgi {
                 let wait_ms = frame_budget.as_millis().clamp(4, 33) as u32;
                 match d.capture_rgba(wait_ms, max_h, want_cursor, mon) {
                     DxgiCaptureOutcome::Frame(w, h, rgba) => {
+                        emitted_initial = true;
                         produced = Some((w, h, rgba));
                     }
-                    DxgiCaptureOutcome::Timeout => {
-                        dxgi_timed_out = true;
-                        // Emit at least one initial frame via GDI if DXGI hasn't delivered any frame yet
-                        if seq_counter == 0 {
+                    DxgiCaptureOutcome::Timeout | DxgiCaptureOutcome::Unchanged => {
+                        dxgi_idle = true;
+                        // DXGI returns Timeout or LastPresentTime==0 (blank surface) on a static
+                        // desktop right after attach/rebind/wake: seed one real visible frame via
+                        // GDI immediately so the controller NEVER sees a solid black screen!
+                        if !emitted_initial {
                             if gdi.is_none() {
                                 gdi = GdiMonitorCapturer::new(mon);
                             }
                             if let Some(ref mut g) = gdi {
                                 produced = g.capture_rgba(mon, max_h, want_cursor);
+                                if produced.is_some() {
+                                    emitted_initial = true;
+                                }
                             }
                         }
                     }
                     DxgiCaptureOutcome::Lost => {
                         dxgi = None;
+                        emitted_initial = false;
                         next_dxgi_retry = Instant::now() + Duration::from_millis(400);
                         state.rebind_epoch.fetch_add(1, Ordering::AcqRel);
                         let _ = bind_current_thread_to_active_input_desktop();
@@ -303,13 +327,16 @@ impl CaptureHub {
                 }
             }
 
-            // Tier 2: GDI BitBlt fallback (Winlogon / UAC / headless / VM without DXGI duplication)
-            if produced.is_none() && !dxgi_timed_out {
+            // Tier 2: GDI BitBlt fallback (Winlogon / UAC / HDR non-BGRA / headless / VM without DXGI)
+            if produced.is_none() && !dxgi_idle {
                 if gdi.is_none() {
                     gdi = GdiMonitorCapturer::new(mon);
                 }
                 if let Some(ref mut g) = gdi {
                     produced = g.capture_rgba(mon, max_h, want_cursor);
+                    if produced.is_some() {
+                        emitted_initial = true;
+                    }
                 }
             }
 
@@ -329,7 +356,7 @@ impl CaptureHub {
             }
 
             let elapsed = t0.elapsed();
-            if elapsed < frame_budget && !dxgi_timed_out {
+            if elapsed < frame_budget && !dxgi_idle {
                 std::thread::sleep(frame_budget - elapsed);
             }
         }
@@ -629,6 +656,7 @@ pub fn list_monitors() -> Vec<MonitorDescriptor> {
 #[cfg(target_os = "windows")]
 enum DxgiCaptureOutcome {
     Frame(u32, u32, Vec<u8>),
+    Unchanged,
     Timeout,
     Lost,
 }
@@ -714,6 +742,9 @@ impl DxgiMonitorCapturer {
             D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
             D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
         };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM,
+        };
         use windows::Win32::Graphics::Dxgi::{
             DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
         };
@@ -740,6 +771,13 @@ impl DxgiMonitorCapturer {
             }
             let _guard = ReleaseGuard(&self.duplication);
 
+            // CRITICAL DXGI 1.2 guard: when LastPresentTime == 0 && AccumulatedFrames == 0
+            // (fresh duplication attach or mouse-only update), the desktop surface has NOT been
+            // presented yet and contains an all-zero BLACK texture! Never emit it as a valid frame.
+            if info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
+                return DxgiCaptureOutcome::Unchanged;
+            }
+
             let Some(res) = resource else {
                 return DxgiCaptureOutcome::Timeout;
             };
@@ -748,6 +786,12 @@ impl DxgiMonitorCapturer {
             };
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
+            if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                && desc.Format != DXGI_FORMAT_B8G8R8X8_UNORM
+            {
+                // HDR / 10-bit surface: fall back to GDI BitBlt SDR BGRA so colors are never black/corrupt.
+                return DxgiCaptureOutcome::Lost;
+            }
 
             if self.staging.is_none() || self.staging_w != desc.Width || self.staging_h != desc.Height {
                 let st_desc = D3D11_TEXTURE2D_DESC {

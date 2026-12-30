@@ -645,9 +645,9 @@ pub fn set_display_resolution(
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Graphics::Gdi::{
-            CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-            DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
-            EnumDisplaySettingsW,
+            CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
+            DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
+            DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsW,
         };
 
         let dev_w = encode_utf16_z(&mon.device_name);
@@ -733,24 +733,113 @@ pub fn set_display_resolution(
         let target_h = (height.clamp(600, 4320)) & !1;
 
         let apply_mode = |w: u32, h: u32| -> i32 {
-            let dm = DEVMODEW {
+            // Find the exact OS-enumerated DEVMODEW (32bpp + matching/best refresh rate) so GPU
+            // drivers on physical displays never reject bare DM_PELSWIDTH|DM_PELSHEIGHT with code=-1.
+            let mut matched: Option<DEVMODEW> = None;
+            let mut idx = 0u32;
+            loop {
+                let mut cand = DEVMODEW {
+                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                    ..Default::default()
+                };
+                let ok = unsafe {
+                    EnumDisplaySettingsW(
+                        windows::core::PCWSTR(dev_w.as_ptr()),
+                        ENUM_DISPLAY_SETTINGS_MODE(idx),
+                        &mut cand,
+                    )
+                    .as_bool()
+                };
+                if !ok {
+                    break;
+                }
+                idx += 1;
+                if cand.dmPelsWidth == w && cand.dmPelsHeight == h && cand.dmBitsPerPel >= 24 {
+                    let take = match matched {
+                        None => true,
+                        Some(ref prev) => {
+                            let prev_32 = prev.dmBitsPerPel == 32;
+                            let cand_32 = cand.dmBitsPerPel == 32;
+                            (cand_32 && !prev_32)
+                                || (cand_32 == prev_32
+                                    && cand.dmDisplayFrequency > prev.dmDisplayFrequency
+                                    && cand.dmDisplayFrequency <= 144)
+                        }
+                    };
+                    if take {
+                        matched = Some(cand);
+                    }
+                }
+                if idx > 512 {
+                    break;
+                }
+            }
+
+            let mut dm = matched.unwrap_or_else(|| DEVMODEW {
                 dmSize: std::mem::size_of::<DEVMODEW>() as u16,
                 dmPelsWidth: w,
                 dmPelsHeight: h,
-                dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
+                dmBitsPerPel: 32,
+                dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL,
                 ..Default::default()
-            };
-            let flags = if permanent {
+            });
+            dm.dmPelsWidth = w;
+            dm.dmPelsHeight = h;
+            dm.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
+            if dm.dmBitsPerPel >= 24 {
+                dm.dmFields |= DM_BITSPERPEL;
+            }
+            if dm.dmDisplayFrequency >= 24 {
+                dm.dmFields |= DM_DISPLAYFREQUENCY;
+            }
+
+            let base_flags = if permanent {
                 CDS_UPDATEREGISTRY
             } else {
                 CDS_TYPE(0)
             };
+
             unsafe {
-                ChangeDisplaySettingsExW(
+                // Attempt 1: staged apply + atomic commit (required by multi-monitor & modern WDDM drivers)
+                let staged = ChangeDisplaySettingsExW(
                     windows::core::PCWSTR(dev_w.as_ptr()),
                     Some(&dm),
                     None,
-                    flags,
+                    base_flags | CDS_NORESET,
+                    None,
+                );
+                if staged == DISP_CHANGE_SUCCESSFUL {
+                    let commit = ChangeDisplaySettingsExW(None, None, None, CDS_TYPE(0), None);
+                    if commit == DISP_CHANGE_SUCCESSFUL {
+                        return DISP_CHANGE_SUCCESSFUL.0;
+                    }
+                }
+
+                // Attempt 2: direct apply with full matched DEVMODEW
+                let direct = ChangeDisplaySettingsExW(
+                    windows::core::PCWSTR(dev_w.as_ptr()),
+                    Some(&dm),
+                    None,
+                    base_flags,
+                    None,
+                );
+                if direct == DISP_CHANGE_SUCCESSFUL {
+                    return DISP_CHANGE_SUCCESSFUL.0;
+                }
+
+                // Attempt 3: minimal fallback for virtual adapters that reject extra fields
+                let min_dm = DEVMODEW {
+                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                    dmPelsWidth: w,
+                    dmPelsHeight: h,
+                    dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
+                    ..Default::default()
+                };
+                ChangeDisplaySettingsExW(
+                    windows::core::PCWSTR(dev_w.as_ptr()),
+                    Some(&min_dm),
+                    None,
+                    base_flags,
                     None,
                 )
                 .0

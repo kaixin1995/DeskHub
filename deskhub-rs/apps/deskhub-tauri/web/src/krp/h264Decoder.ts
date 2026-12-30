@@ -83,6 +83,8 @@ export function isDecoderQueueWedged(
 }
 
 export const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
+export const LIVE_H264_FLAG_HYBRID_MASK = 1 << 5; // 32: KuKu-GFX hybrid prefix precedes bitstream
+export const LIVE_TILE_PATCH_MAGIC = 0x4c54554b; // "KUTL" LE
 
 const EMPTY_U8 = new Uint8Array(0);
 
@@ -2001,6 +2003,7 @@ export class HardwareH264StreamDecoder {
     const headerKey = (flags & 1) !== 0;
     const pktIsHevc = (flags & 2) !== 0;
     const pktIsYuv444Dual = (flags & 4) !== 0;
+    const pktHasHybridMask = (flags & LIVE_H264_FLAG_HYBRID_MASK) !== 0;
     if (w <= 0 || h <= 0) return false;
     if (pktIsHevc && this.hevcDisabled) {
       this.onHevcFallback?.();
@@ -2008,7 +2011,14 @@ export class HardwareH264StreamDecoder {
     }
     if (seq === this.lastFedSeq && !headerKey) return true;
 
-    const rawBody = new Uint8Array(buf, 20);
+    let rawBody = new Uint8Array(buf, 20);
+    if (pktHasHybridMask) {
+      // Strip v0.1.9.057+ atomic HybridVideoPrefix: [maskLen:u16 LE][colorFlags:u8][gridCols:u8][maskBytes...]
+      if (rawBody.byteLength < 4) return false;
+      const maskLen = rawBody[0] | (rawBody[1] << 8);
+      if (rawBody.byteLength < 4 + maskLen) return false;
+      rawBody = rawBody.subarray(4 + maskLen);
+    }
     let rawAnnexB: Uint8Array = rawBody;
     let auxAnnexB: Uint8Array | null = null;
     if (pktIsYuv444Dual) {
