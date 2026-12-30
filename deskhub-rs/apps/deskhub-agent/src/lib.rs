@@ -68,8 +68,38 @@ mod e2e_tests {
         assert!(!targets.is_empty(), "must expose at least one display target");
         let first = &targets[0];
         assert!(first.capabilities.desktop.is_some());
+        assert!(first.capabilities.media.supports_yuv444);
+        assert!(
+            first
+                .capabilities
+                .media
+                .codecs
+                .contains(&kuku_proto::VideoFrameCodec::H264Yuv444Dual)
+        );
         assert!(first.capabilities.terminal.is_none());
         assert!(first.capabilities.port_mapping.is_none());
+
+        // Verify cursor-in-video toggle updates cursor shape sync to EmbeddedInVideo cleanly
+        client
+            .set_cursor_capture(&first.id, true)
+            .await
+            .expect("enable remote embedded cursor");
+        assert_eq!(
+            rt.backend()
+                .latest_cursor_shape(&first.id)
+                .map(|c| c.shape),
+            Some(kuku_proto::CursorShapeKind::EmbeddedInVideo)
+        );
+        client
+            .set_cursor_capture(&first.id, false)
+            .await
+            .expect("restore controller local cursor");
+        assert_ne!(
+            rt.backend()
+                .latest_cursor_shape(&first.id)
+                .map(|c| c.shape),
+            Some(kuku_proto::CursorShapeKind::EmbeddedInVideo)
+        );
 
         let has_monitors = !crate::capture::list_monitors().is_empty();
         if has_monitors {

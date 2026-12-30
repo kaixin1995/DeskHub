@@ -8,9 +8,9 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kuku_proto::{
-    AppliedDisplayResolution, CursorShapeSync, DEFAULT_DISCOVERY_UDP_PORT, DisplayModesSnapshot,
-    KRP_PROTOCOL_VERSION, KrpInputPacket, LanDiscoveryBeacon, RemoteAppEntry, RemoteNodeKind,
-    RemoteTargetSummary, TargetCapabilities, VideoFrameCodec,
+    AppliedDisplayResolution, CursorShapeKind, CursorShapeSync, DEFAULT_DISCOVERY_UDP_PORT,
+    DisplayModesSnapshot, KRP_PROTOCOL_VERSION, KrpInputPacket, LanDiscoveryBeacon, RemoteAppEntry,
+    RemoteNodeKind, RemoteTargetSummary, TargetCapabilities, VideoFrameCodec,
 };
 use kuku_remote::{
     HostClipboardSnapshot, HostIdentityKeypair, PrivateNodeAnnounceMeta, RemoteHostBackend,
@@ -204,10 +204,12 @@ impl DeskHubWindowsBackend {
         // Prefer H.264 Annex-B + Dual-YUV444 (no HEVC stall on WebView2 controllers).
         caps.media.codecs = vec![
             VideoFrameCodec::H264AnnexB,
+            VideoFrameCodec::H264Yuv444Dual,
             VideoFrameCodec::ZlibRgb565,
             VideoFrameCodec::ZlibRgba,
             VideoFrameCodec::RawRgba,
         ];
+        caps.media.supports_yuv444 = true;
         caps.media.supports_audio_capture = cfg.enable_audio;
         if let Some(ref mut d) = caps.desktop {
             d.is_virtual = mon.is_virtual;
@@ -412,7 +414,15 @@ impl RemoteHostBackend for DeskHubWindowsBackend {
         self.capture.capture_rebind_epoch(target_id)
     }
 
-    fn latest_cursor_shape(&self, _target_id: &str) -> Option<CursorShapeSync> {
+    fn latest_cursor_shape(&self, target_id: &str) -> Option<CursorShapeSync> {
+        if self.capture.is_cursor_captured(target_id) {
+            return Some(CursorShapeSync {
+                shape: CursorShapeKind::EmbeddedInVideo,
+                visible: true,
+                hot_x: 0,
+                hot_y: 0,
+            });
+        }
         Some(input::current_cursor_shape())
     }
 
@@ -607,8 +617,12 @@ impl RemoteHostBackend for DeskHubWindowsBackend {
         if remaining == 0 {
             self.input.release_all();
             display::restore_all_temporary_modes();
-            if had_vdd {
+            // Keep virtual display resident on headless machines (0 physical monitors) so
+            // DWM/GPU never falls back to black/white screen when the user disconnects;
+            // on machines with physical monitors, clean up orphaned session-created VDDs.
+            if had_vdd && list_monitors().iter().any(|m| !m.is_virtual) {
                 let _ = display::remove_virtual_display();
+                self.capture.bump_topology_epoch();
             }
             update_windows_keep_awake(false);
         }

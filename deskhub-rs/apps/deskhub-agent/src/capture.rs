@@ -130,7 +130,18 @@ impl CaptureHub {
 
     pub fn set_cursor_capture(&self, target_id: &str, capture_cursor: bool) {
         let w = self.get_or_create_worker(target_id);
-        w.capture_cursor.store(capture_cursor, Ordering::Release);
+        let prev = w.capture_cursor.swap(capture_cursor, Ordering::AcqRel);
+        if prev != capture_cursor {
+            w.force_seed_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn is_cursor_captured(&self, target_id: &str) -> bool {
+        self.workers
+            .lock()
+            .get(target_id)
+            .map(|w| w.capture_cursor.load(Ordering::Acquire))
+            .unwrap_or(false)
     }
 
     pub fn wake(self: &Arc<Self>, target_id: &str, moving_fps: u32) {
@@ -669,6 +680,7 @@ struct DxgiMonitorCapturer {
     staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     staging_w: u32,
     staging_h: u32,
+    has_presented_once: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -724,6 +736,7 @@ impl DxgiMonitorCapturer {
                         staging: None,
                         staging_w: 0,
                         staging_h: 0,
+                        has_presented_once: false,
                     });
                 }
             }
@@ -735,8 +748,8 @@ impl DxgiMonitorCapturer {
         &mut self,
         timeout_ms: u32,
         max_height_px: u32,
-        _want_cursor: bool,
-        _mon: &MonitorDescriptor,
+        want_cursor: bool,
+        mon: &MonitorDescriptor,
     ) -> DxgiCaptureOutcome {
         use windows::Win32::Graphics::Direct3D11::{
             D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -772,10 +785,16 @@ impl DxgiMonitorCapturer {
             let _guard = ReleaseGuard(&self.duplication);
 
             // CRITICAL DXGI 1.2 guard: when LastPresentTime == 0 && AccumulatedFrames == 0
-            // (fresh duplication attach or mouse-only update), the desktop surface has NOT been
-            // presented yet and contains an all-zero BLACK texture! Never emit it as a valid frame.
-            if info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
-                return DxgiCaptureOutcome::Unchanged;
+            // before the desktop has ever presented on this duplication, the texture is all-zero
+            // BLACK. If it HAS already presented AND cursor-in-video is requested, mouse-only
+            // updates still re-composite the cursor over the last valid desktop surface!
+            let no_desktop_present = info.LastPresentTime == 0 && info.AccumulatedFrames == 0;
+            if no_desktop_present {
+                if !self.has_presented_once || !want_cursor || info.LastMouseUpdateTime == 0 {
+                    return DxgiCaptureOutcome::Unchanged;
+                }
+            } else {
+                self.has_presented_once = true;
             }
 
             let Some(res) = resource else {
@@ -818,7 +837,9 @@ impl DxgiMonitorCapturer {
             let Some(ref staging) = self.staging else {
                 return DxgiCaptureOutcome::Lost;
             };
-            self.context.CopyResource(staging, &tex);
+            if !no_desktop_present {
+                self.context.CopyResource(staging, &tex);
+            }
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             if self
@@ -840,10 +861,159 @@ impl DxgiMonitorCapturer {
             self.context.Unmap(staging, 0);
 
             match conv {
-                Some((w, h, rgba)) => DxgiCaptureOutcome::Frame(w, h, rgba),
+                Some((w, h, mut rgba)) => {
+                    if want_cursor {
+                        composite_win32_cursor_onto_rgba(&mut rgba, w, h, mon);
+                    }
+                    DxgiCaptureOutcome::Frame(w, h, rgba)
+                }
                 None => DxgiCaptureOutcome::Timeout,
             }
         }
+    }
+}
+
+/// Renders the current Windows cursor (respecting `ICONINFO` hotspot) into an RGBA8888 frame
+/// when the controller explicitly requests `capture_cursor = true` ("远端内嵌光标").
+#[cfg(target_os = "windows")]
+fn composite_win32_cursor_onto_rgba(
+    rgba: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    mon: &MonitorDescriptor,
+) {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, ICONINFO,
+    };
+
+    if dst_w == 0 || dst_h == 0 || mon.width == 0 || mon.height == 0 {
+        return;
+    }
+    unsafe {
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut ci).is_err()
+            || ci.flags != CURSOR_SHOWING
+            || ci.hCursor.is_invalid()
+        {
+            return;
+        }
+        let mut hot_x = 0i32;
+        let mut hot_y = 0i32;
+        let mut ii = ICONINFO::default();
+        if GetIconInfo(ci.hCursor.into(), &mut ii).is_ok() {
+            hot_x = ii.xHotspot as i32;
+            hot_y = ii.yHotspot as i32;
+            if !ii.hbmMask.is_invalid() {
+                let _ = DeleteObject(ii.hbmMask.into());
+            }
+            if !ii.hbmColor.is_invalid() {
+                let _ = DeleteObject(ii.hbmColor.into());
+            }
+        }
+        let rel_x = ci.ptScreenPos.x - mon.origin_x - hot_x;
+        let rel_y = ci.ptScreenPos.y - mon.origin_y - hot_y;
+        let scaled_x = ((i64::from(rel_x) * i64::from(dst_w)) / i64::from(mon.width)) as i32;
+        let scaled_y = ((i64::from(rel_y) * i64::from(dst_h)) / i64::from(mon.height)) as i32;
+        const CUR_SZ: i32 = 64;
+        if scaled_x <= -CUR_SZ
+            || scaled_y <= -CUR_SZ
+            || scaled_x >= dst_w as i32
+            || scaled_y >= dst_h as i32
+        {
+            return;
+        }
+
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: CUR_SZ,
+                biHeight: -CUR_SZ,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+        else {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return;
+        };
+        let _ = ReleaseDC(None, screen_dc);
+        if bmp.is_invalid() || bits_ptr.is_null() {
+            if !bmp.is_invalid() {
+                let _ = DeleteObject(bmp.into());
+            }
+            let _ = DeleteDC(mem_dc);
+            return;
+        }
+        let old = SelectObject(mem_dc, bmp.into());
+        let cur_slice = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (CUR_SZ * CUR_SZ * 4) as usize);
+
+        // Copy underlying desktop patch (converted RGBA -> BGRA) into cursor DIB so XOR / monochrome
+        // cursors (like I-Beam) invert cleanly over both light and dark backgrounds!
+        for cy in 0..CUR_SZ {
+            let dy = scaled_y + cy;
+            if dy < 0 || dy >= dst_h as i32 {
+                continue;
+            }
+            for cx in 0..CUR_SZ {
+                let dx = scaled_x + cx;
+                if dx < 0 || dx >= dst_w as i32 {
+                    continue;
+                }
+                let si = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
+                let di = ((cy as usize) * (CUR_SZ as usize) + (cx as usize)) * 4;
+                cur_slice[di] = rgba[si + 2];
+                cur_slice[di + 1] = rgba[si + 1];
+                cur_slice[di + 2] = rgba[si];
+                cur_slice[di + 3] = 255;
+            }
+        }
+
+        if DrawIconEx(mem_dc, 0, 0, ci.hCursor.into(), 0, 0, 0, None, DI_NORMAL).is_ok() {
+            for cy in 0..CUR_SZ {
+                let dy = scaled_y + cy;
+                if dy < 0 || dy >= dst_h as i32 {
+                    continue;
+                }
+                for cx in 0..CUR_SZ {
+                    let dx = scaled_x + cx;
+                    if dx < 0 || dx >= dst_w as i32 {
+                        continue;
+                    }
+                    let si = ((cy as usize) * (CUR_SZ as usize) + (cx as usize)) * 4;
+                    let di = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
+                    rgba[di] = cur_slice[si + 2];
+                    rgba[di + 1] = cur_slice[si + 1];
+                    rgba[di + 2] = cur_slice[si];
+                    rgba[di + 3] = 255;
+                }
+            }
+        }
+
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
     }
 }
 
@@ -960,6 +1130,8 @@ impl GdiMonitorCapturer {
                 return None;
             }
             if want_cursor {
+                use windows::Win32::Graphics::Gdi::DeleteObject;
+                use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
                 let mut ci = CURSORINFO {
                     cbSize: std::mem::size_of::<CURSORINFO>() as u32,
                     ..Default::default()
@@ -968,8 +1140,21 @@ impl GdiMonitorCapturer {
                     && ci.flags == CURSOR_SHOWING
                     && !ci.hCursor.is_invalid()
                 {
-                    let cx = ci.ptScreenPos.x - mon.origin_x;
-                    let cy = ci.ptScreenPos.y - mon.origin_y;
+                    let mut hot_x = 0i32;
+                    let mut hot_y = 0i32;
+                    let mut ii = ICONINFO::default();
+                    if GetIconInfo(ci.hCursor.into(), &mut ii).is_ok() {
+                        hot_x = ii.xHotspot as i32;
+                        hot_y = ii.yHotspot as i32;
+                        if !ii.hbmMask.is_invalid() {
+                            let _ = DeleteObject(ii.hbmMask.into());
+                        }
+                        if !ii.hbmColor.is_invalid() {
+                            let _ = DeleteObject(ii.hbmColor.into());
+                        }
+                    }
+                    let cx = ci.ptScreenPos.x - mon.origin_x - hot_x;
+                    let cy = ci.ptScreenPos.y - mon.origin_y - hot_y;
                     if cx >= -64
                         && cy >= -64
                         && cx < (self.width as i32 + 64)

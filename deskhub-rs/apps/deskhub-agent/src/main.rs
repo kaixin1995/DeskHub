@@ -242,6 +242,11 @@ fn run_headless_or_worker(data_dir: PathBuf, worker_mode: bool) -> Result<(), St
 }
 
 fn main() -> ExitCode {
+    // Enable Per-Monitor V2 DPI awareness upfront across ALL modes (Tray, --headless, --worker
+    // SYSTEM service) so monitor bounds, SendInput coordinates, and GDI capture are always
+    // physical-pixel accurate on 125%/150%/200% Windows displays.
+    deskhub_agent::capture::init_process_dpi_awareness();
+
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {

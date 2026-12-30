@@ -694,6 +694,34 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
             send_key_input(0xA4, 0x38, false, false);
             Ok("已发送 Alt+Tab".into())
         }
+        "win_r" => {
+            send_key_input(0x5B, 0x5B, true, true);
+            send_key_input(0x52, 0x13, false, true);
+            send_key_input(0x52, 0x13, false, false);
+            send_key_input(0x5B, 0x5B, true, false);
+            Ok("已发送 Win+R".into())
+        }
+        "win_e" => {
+            send_key_input(0x5B, 0x5B, true, true);
+            send_key_input(0x45, 0x12, false, true);
+            send_key_input(0x45, 0x12, false, false);
+            send_key_input(0x5B, 0x5B, true, false);
+            Ok("已发送 Win+E".into())
+        }
+        "win_tab" => {
+            send_key_input(0x5B, 0x5B, true, true);
+            send_key_input(0x09, 0x0F, false, true);
+            send_key_input(0x09, 0x0F, false, false);
+            send_key_input(0x5B, 0x5B, true, false);
+            Ok("已发送 Win+Tab".into())
+        }
+        "alt_f4" => {
+            send_key_input(0xA4, 0x38, false, true);
+            send_key_input(0x73, 0x3E, false, true);
+            send_key_input(0x73, 0x3E, false, false);
+            send_key_input(0xA4, 0x38, false, false);
+            Ok("已发送 Alt+F4".into())
+        }
         _ => Err(format!("不支持的组合键: {combo}")),
     }
 }
@@ -703,6 +731,11 @@ fn trigger_windows_sas() -> Result<String, String> {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::core::{PCWSTR, s};
 
+    if !crate::service::is_running_as_admin() {
+        return Err(
+            "当前被控端未以系统服务/管理员身份运行，Windows 内核禁止非系统服务调用 Ctrl+Alt+Del（请在被控端点击「安装系统服务」）".into(),
+        );
+    }
     let dll: Vec<u16> = "sas.dll\0".encode_utf16().collect();
     unsafe {
         let hmod = LoadLibraryW(PCWSTR(dll.as_ptr()))

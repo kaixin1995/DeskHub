@@ -137,22 +137,106 @@ pub fn render_vdd_settings_xml_for_build(
     os_build: u32,
 ) -> String {
     let clamped_count = count.clamp(1, 4);
+    let variant = select_vdd_driver_variant(os_build);
+
+    // Windows 10 (`MttVDD 24.12.24`): MUST use the native 5-block `<options>` schema with
+    // disjoint per-resolution 30Hz + `<global>` rates (0 Cartesian duplicates, <= 55 modes),
+    // and MUST NOT include 26.12.3-only `<iddcx>` / `<D3D12SwapChain>` / `<colour>` tags.
+    if variant == VddDriverVariant::Win10Legacy2412 {
+        const WIN10_MAX_EXPANDED_MODES: usize = 55;
+        const WIN10_PER_RES_HZ: u32 = 30;
+        let mut global_rates: Vec<u32> = vec![60, 90, 120, 144];
+        let mut resolutions: Vec<(u32, u32)> = vec![
+            (1280, 720),
+            (1366, 768),
+            (1600, 900),
+            (1920, 1080),
+            (1920, 1200),
+            (2560, 1440),
+            (2560, 1600),
+            (3840, 2160),
+        ];
+        for &(w, h, hz) in custom_modes.iter().rev() {
+            let cw = w.clamp(800, 7680);
+            let ch = h.clamp(600, 4320);
+            let chz = hz.clamp(24, 240);
+            let need_res = !resolutions.contains(&(cw, ch));
+            let need_hz = chz != WIN10_PER_RES_HZ && !global_rates.contains(&chz);
+            let next_res_len = resolutions.len() + usize::from(need_res);
+            let next_rate_len = 1 + global_rates.len() + usize::from(need_hz);
+            if next_res_len * next_rate_len <= WIN10_MAX_EXPANDED_MODES {
+                if need_res {
+                    resolutions.push((cw, ch));
+                }
+                if need_hz {
+                    global_rates.push(chz);
+                }
+            } else if need_res
+                && next_res_len * (1 + global_rates.len()) <= WIN10_MAX_EXPANDED_MODES
+            {
+                resolutions.push((cw, ch));
+            }
+        }
+        global_rates.sort_unstable();
+
+        let mut global_xml = String::new();
+        for r in global_rates {
+            global_xml.push_str(&format!("        <g_refresh_rate>{r}</g_refresh_rate>\n"));
+        }
+        let mut res_xml = String::new();
+        for (w, h) in resolutions {
+            res_xml.push_str(&format!(
+                "        <resolution>\n            <width>{w}</width>\n            <height>{h}</height>\n            <refresh_rate>{WIN10_PER_RES_HZ}</refresh_rate>\n        </resolution>\n"
+            ));
+        }
+        return format!(
+            "<?xml version='1.0' encoding='utf-8'?>\n\
+<vdd_settings>\n\
+    <monitors>\n\
+        <count>{clamped_count}</count>\n\
+    </monitors>\n\
+    <gpu>\n\
+        <friendlyname>default</friendlyname>\n\
+    </gpu>\n\
+    <global>\n\
+{global_xml}    </global>\n\
+    <resolutions>\n\
+{res_xml}    </resolutions>\n\
+    <options>\n\
+        <CustomEdid>false</CustomEdid>\n\
+        <PreventSpoof>false</PreventSpoof>\n\
+        <EdidCeaOverride>false</EdidCeaOverride>\n\
+        <HardwareCursor>true</HardwareCursor>\n\
+        <SDR10bit>false</SDR10bit>\n\
+        <HDRPlus>false</HDRPlus>\n\
+        <logging>false</logging>\n\
+        <debuglogging>false</debuglogging>\n\
+    </options>\n\
+</vdd_settings>\n"
+        );
+    }
+
+    // Windows 11 (`MttVDD 26.12.3`, `IddCx 1.11`): full modern schema with `<iddcx><D3D12SwapChain>`.
     let d3d12_swapchain = should_enable_d3d12_swapchain_for_build(os_build);
     let mut rates = vec![30u32, 60, 90, 120, 144];
     let mut modes: Vec<(u32, u32, u32)> = vec![
         (1280, 720, 60),
         (1280, 800, 60),
+        (1366, 768, 60),
+        (1440, 900, 60),
         (1600, 900, 60),
+        (1680, 1050, 60),
         (1920, 1080, 60),
         (1920, 1200, 60),
         (2560, 1440, 60),
         (2560, 1600, 60),
+        (3440, 1440, 60),
         (3840, 2160, 60),
     ];
     for &(w, h, hz) in custom_modes {
         let cw = w.clamp(800, 7680);
         let ch = h.clamp(600, 4320);
-        let chz = hz.clamp(30, 144);
+        let chz = hz.clamp(24, 240);
         if !rates.contains(&chz) {
             rates.push(chz);
         }
@@ -196,7 +280,24 @@ pub fn render_vdd_settings_xml_for_build(
         <HDRPlus>false</HDRPlus>\n\
         <ColourFormat>RGB</ColourFormat>\n\
     </colour>\n\
-    <D3D12SwapChain>{d3d12_swapchain}</D3D12SwapChain>\n\
+    <cursor>\n\
+        <HardwareCursor>true</HardwareCursor>\n\
+        <CursorMaxX>128</CursorMaxX>\n\
+        <CursorMaxY>128</CursorMaxY>\n\
+        <AlphaCursorSupport>true</AlphaCursorSupport>\n\
+        <XorCursorSupportLevel>2</XorCursorSupportLevel>\n\
+    </cursor>\n\
+    <edid>\n\
+        <CustomEdid>false</CustomEdid>\n\
+        <CustomDisplayId>false</CustomDisplayId>\n\
+        <PreventSpoof>false</PreventSpoof>\n\
+        <EdidCeaOverride>false</EdidCeaOverride>\n\
+    </edid>\n\
+    <iddcx>\n\
+        <D3D12SwapChain>{d3d12_swapchain}</D3D12SwapChain>\n\
+        <VirtualI2c>false</VirtualI2c>\n\
+        <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>\n\
+    </iddcx>\n\
 </vdd_settings>\n"
     )
 }
@@ -334,12 +435,332 @@ fn write_vdd_settings_and_registry(count: u32, custom_modes: &[(u32, u32, u32)])
 }
 
 #[cfg(target_os = "windows")]
+fn pretrust_vdd_catalog_cert(cat_path: &Path) {
+    use std::ffi::c_void;
+
+    const CERT_QUERY_OBJECT_FILE: u32 = 1;
+    const CERT_QUERY_CONTENT_FLAG_ALL: u32 = 0x3FFE;
+    const CERT_QUERY_FORMAT_FLAG_ALL: u32 = 0x000E;
+    const CERT_STORE_PROV_SYSTEM_W: *const u8 = 10 as *const u8;
+    const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 0x0002_0000;
+    const CERT_STORE_ADD_REPLACE_EXISTING: u32 = 3;
+    const CERT_NAME_SIMPLE_DISPLAY_TYPE: u32 = 4;
+    const CERT_NAME_ISSUER_FLAG: u32 = 1;
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptQueryObject(
+            dw_object_type: u32,
+            pv_object: *const c_void,
+            dw_expected_content_type_flags: u32,
+            dw_expected_format_type_flags: u32,
+            dw_flags: u32,
+            pdw_msg_and_cert_encoding_type: *mut u32,
+            pdw_content_type: *mut u32,
+            pdw_format_type: *mut u32,
+            ph_cert_store: *mut *mut c_void,
+            ph_msg: *mut *mut c_void,
+            ppv_context: *mut *const c_void,
+        ) -> i32;
+        fn CertOpenStore(
+            lpsz_store_provider: *const u8,
+            dw_encoding_type: u32,
+            h_crypt_prov: usize,
+            dw_flags: u32,
+            pv_para: *const c_void,
+        ) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            h_cert_store: *mut c_void,
+            p_prev: *const c_void,
+        ) -> *const c_void;
+        fn CertGetNameStringW(
+            p_cert_context: *const c_void,
+            dw_type: u32,
+            dw_flags: u32,
+            pv_type_para: *const c_void,
+            psz_name_string: *mut u16,
+            cch_name_string: u32,
+        ) -> u32;
+        fn CertAddCertificateContextToStore(
+            h_cert_store: *mut c_void,
+            p_cert_context: *const c_void,
+            dw_add_disposition: u32,
+            pp_store_context: *mut *const c_void,
+        ) -> i32;
+        fn CertFreeCertificateContext(p_cert_context: *const c_void) -> i32;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+        fn CryptMsgClose(h_crypt_msg: *mut c_void) -> i32;
+    }
+
+    let cert_name = |ctx: *const c_void, flags: u32| -> String {
+        let mut buf = [0u16; 256];
+        let n = unsafe {
+            CertGetNameStringW(
+                ctx,
+                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        };
+        if n <= 1 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&buf[..(n as usize - 1)])
+        }
+    };
+
+    let cat_w = encode_utf16_z(&cat_path.to_string_lossy());
+    unsafe {
+        let mut enc_type = 0u32;
+        let mut content_type = 0u32;
+        let mut format_type = 0u32;
+        let mut h_cat_store: *mut c_void = std::ptr::null_mut();
+        let mut h_msg: *mut c_void = std::ptr::null_mut();
+        if CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            cat_w.as_ptr().cast(),
+            CERT_QUERY_CONTENT_FLAG_ALL,
+            CERT_QUERY_FORMAT_FLAG_ALL,
+            0,
+            &mut enc_type,
+            &mut content_type,
+            &mut format_type,
+            &mut h_cat_store,
+            &mut h_msg,
+            std::ptr::null_mut(),
+        ) == 0
+            || h_cat_store.is_null()
+        {
+            if !h_msg.is_null() {
+                let _ = CryptMsgClose(h_msg);
+            }
+            return;
+        }
+        let pub_w = encode_utf16_z("TrustedPublisher");
+        let ca_w = encode_utf16_z("CA");
+        let h_pub = CertOpenStore(
+            CERT_STORE_PROV_SYSTEM_W,
+            0,
+            0,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE,
+            pub_w.as_ptr().cast(),
+        );
+        let h_ca = CertOpenStore(
+            CERT_STORE_PROV_SYSTEM_W,
+            0,
+            0,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE,
+            ca_w.as_ptr().cast(),
+        );
+        let mut cur: *const c_void = std::ptr::null();
+        loop {
+            cur = CertEnumCertificatesInStore(h_cat_store, cur);
+            if cur.is_null() {
+                break;
+            }
+            let subj = cert_name(cur, 0);
+            let iss = cert_name(cur, CERT_NAME_ISSUER_FLAG);
+            if subj.is_empty() || subj.eq_ignore_ascii_case(&iss) {
+                continue;
+            }
+            let low = subj.to_ascii_lowercase();
+            let target_store = if low.contains("codesigning ca") || low.contains("code signing ca") {
+                h_ca
+            } else {
+                h_pub
+            };
+            if !target_store.is_null() {
+                let _ = CertAddCertificateContextToStore(
+                    target_store,
+                    cur,
+                    CERT_STORE_ADD_REPLACE_EXISTING,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        if !cur.is_null() {
+            let _ = CertFreeCertificateContext(cur);
+        }
+        if !h_pub.is_null() {
+            let _ = CertCloseStore(h_pub, 0);
+        }
+        if !h_ca.is_null() {
+            let _ = CertCloseStore(h_ca, 0);
+        }
+        let _ = CertCloseStore(h_cat_store, 0);
+        if !h_msg.is_null() {
+            let _ = CryptMsgClose(h_msg);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_existing_mttvdd_device_state(enable: bool) -> Result<bool, String> {
+    use windows::core::GUID;
+
+    const DIGCF_ALLCLASSES: u32 = 0x0000_0004;
+    const SPDRP_HARDWAREID: u32 = 0x0000_0001;
+    const DIF_PROPERTYCHANGE: u32 = 0x0000_0012;
+    const DICS_ENABLE: u32 = 0x0000_0001;
+    const DICS_DISABLE: u32 = 0x0000_0002;
+    const DICS_FLAG_GLOBAL: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    struct SpDevInfoData {
+        cb_size: u32,
+        class_guid: GUID,
+        dev_inst: u32,
+        reserved: usize,
+    }
+
+    #[repr(C)]
+    struct SpClassInstallHeader {
+        cb_size: u32,
+        install_function: u32,
+    }
+
+    #[repr(C)]
+    struct SpPropChangeParams {
+        header: SpClassInstallHeader,
+        state_change: u32,
+        scope: u32,
+        hw_profile: u32,
+    }
+
+    #[link(name = "setupapi")]
+    unsafe extern "system" {
+        fn SetupDiGetClassDevsW(
+            class_guid: *const GUID,
+            enumerator: *const u16,
+            hwnd: isize,
+            flags: u32,
+        ) -> isize;
+        fn SetupDiEnumDeviceInfo(
+            dev_info_set: isize,
+            member_index: u32,
+            dev_info_data: *mut SpDevInfoData,
+        ) -> i32;
+        fn SetupDiGetDeviceRegistryPropertyW(
+            dev_info_set: isize,
+            dev_info_data: *mut SpDevInfoData,
+            property: u32,
+            property_reg_data_type: *mut u32,
+            property_buffer: *mut u8,
+            property_buffer_size: u32,
+            required_size: *mut u32,
+        ) -> i32;
+        fn SetupDiSetClassInstallParamsW(
+            dev_info_set: isize,
+            dev_info_data: *mut SpDevInfoData,
+            class_install_params: *const SpClassInstallHeader,
+            class_install_params_size: u32,
+        ) -> i32;
+        fn SetupDiCallClassInstaller(
+            install_function: u32,
+            dev_info_set: isize,
+            dev_info_data: *mut SpDevInfoData,
+        ) -> i32;
+        fn SetupDiDestroyDeviceInfoList(dev_info_set: isize) -> i32;
+    }
+
+    let state_change = if enable { DICS_ENABLE } else { DICS_DISABLE };
+    unsafe {
+        let hdev = SetupDiGetClassDevsW(std::ptr::null(), std::ptr::null(), 0, DIGCF_ALLCLASSES);
+        if hdev == -1 || hdev == 0 {
+            return Err("SetupDiGetClassDevsW 失败".into());
+        }
+        let mut found = false;
+        let mut ok_count = 0u32;
+        let mut idx = 0u32;
+        loop {
+            let mut data = SpDevInfoData {
+                cb_size: std::mem::size_of::<SpDevInfoData>() as u32,
+                class_guid: GUID::zeroed(),
+                dev_inst: 0,
+                reserved: 0,
+            };
+            if SetupDiEnumDeviceInfo(hdev, idx, &mut data) == 0 {
+                break;
+            }
+            idx += 1;
+            let mut reg_type = 0u32;
+            let mut buf = [0u16; 512];
+            let mut req_bytes = 0u32;
+            if SetupDiGetDeviceRegistryPropertyW(
+                hdev,
+                &mut data,
+                SPDRP_HARDWAREID,
+                &mut reg_type,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 2) as u32,
+                &mut req_bytes,
+            ) == 0
+            {
+                continue;
+            }
+            let units = ((req_bytes as usize) / 2).min(buf.len());
+            let matched = buf[..units].split(|&c| c == 0).any(|part| {
+                if part.is_empty() {
+                    return false;
+                }
+                let s = String::from_utf16_lossy(part).to_ascii_lowercase();
+                s == r"root\mttvdd" || s == "mttvdd"
+            });
+            if !matched {
+                continue;
+            }
+            found = true;
+            let params = SpPropChangeParams {
+                header: SpClassInstallHeader {
+                    cb_size: std::mem::size_of::<SpClassInstallHeader>() as u32,
+                    install_function: DIF_PROPERTYCHANGE,
+                },
+                state_change,
+                scope: DICS_FLAG_GLOBAL,
+                hw_profile: 0,
+            };
+            if SetupDiSetClassInstallParamsW(
+                hdev,
+                &mut data,
+                &params.header,
+                std::mem::size_of::<SpPropChangeParams>() as u32,
+            ) != 0
+                && SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, hdev, &mut data) != 0
+            {
+                ok_count += 1;
+            }
+        }
+        let _ = SetupDiDestroyDeviceInfoList(hdev);
+        if found && ok_count == 0 {
+            return Err("切换 Root\\MttVDD 设备状态失败（需管理员权限或系统服务模式）".into());
+        }
+        Ok(found)
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn ensure_vdd_driver_installed() -> Result<(), String> {
     use sha2::{Digest, Sha256};
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     if is_vdd_ready() {
         return Ok(());
     }
+    // If Root\MttVDD already exists but was previously disabled via DICS_DISABLE, re-enable it
+    // cleanly without creating duplicate phantom adapters!
+    if matches!(set_existing_mttvdd_device_state(true), Ok(true)) {
+        for _ in 0..25 {
+            if is_vdd_ready() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    }
+
     // Auto-select Win10 (MttVDD 24.12.24 / IddCx 1.10) vs Win11 (MttVDD 26.12.3 / IddCx 1.11)
     let os_build = detect_windows_os_build();
     let variant = select_vdd_driver_variant(os_build);
@@ -368,6 +789,7 @@ fn ensure_vdd_driver_installed() -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
         .map_err(|e| format!("解压内置驱动包失败: {e}"))?;
     let mut inf_path: Option<std::path::PathBuf> = None;
+    let mut cat_path: Option<std::path::PathBuf> = None;
     for i in 0..archive.len() {
         let mut file = archive
             .by_index(i)
@@ -386,20 +808,24 @@ fn ensure_vdd_driver_installed() -> Result<(), String> {
                 .map_err(|e| format!("写出驱动文件失败: {e}"))?;
             std::io::copy(&mut file, &mut out)
                 .map_err(|e| format!("复制驱动文件失败: {e}"))?;
-            if out_path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("inf"))
-            {
-                inf_path = Some(out_path);
+            if let Some(ext) = out_path.extension().and_then(|s| s.to_str()) {
+                if ext.eq_ignore_ascii_case("inf") {
+                    inf_path = Some(out_path);
+                } else if ext.eq_ignore_ascii_case("cat") {
+                    cat_path = Some(out_path);
+                }
             }
         }
     }
     let inf = inf_path.ok_or_else(|| "内置驱动包中未找到 .inf 安装文件".to_owned())?;
+    if let Some(ref cat) = cat_path {
+        pretrust_vdd_catalog_cert(cat);
+    }
 
-    // Install driver package via pnputil (built into Windows 10/11) and attach Root\MttVDD
+    // Install driver package silently via pnputil (zero console flash)
     let pnp = std::process::Command::new("pnputil.exe")
         .args(["/add-driver", &inf.to_string_lossy(), "/install"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("调用 pnputil 失败（需管理员权限或系统服务模式）: {e}"))?;
     if !pnp.status.success() && !is_vdd_ready() {
@@ -413,7 +839,7 @@ fn ensure_vdd_driver_installed() -> Result<(), String> {
     // Create/update Root\MttVDD device node via SetupAPI + newdev.dll
     install_root_mttvdd_device(&inf)?;
 
-    for _ in 0..25 {
+    for _ in 0..30 {
         if is_vdd_ready() {
             return Ok(());
         }
@@ -633,6 +1059,134 @@ pub fn list_display_modes(mon: &MonitorDescriptor) -> Result<DisplayModesSnapsho
     }
 }
 
+#[cfg(target_os = "windows")]
+fn apply_display_mode_robust(
+    device_name: &str,
+    w: u32,
+    h: u32,
+    preferred_hz: Option<u32>,
+    permanent: bool,
+) -> i32 {
+    use windows::Win32::Graphics::Gdi::{
+        CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
+        DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+        ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsW,
+    };
+
+    let dev_w = encode_utf16_z(device_name);
+    let mut matched: Option<DEVMODEW> = None;
+    let mut idx = 0u32;
+    loop {
+        let mut cand = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            EnumDisplaySettingsW(
+                windows::core::PCWSTR(dev_w.as_ptr()),
+                ENUM_DISPLAY_SETTINGS_MODE(idx),
+                &mut cand,
+            )
+            .as_bool()
+        };
+        if !ok {
+            break;
+        }
+        idx += 1;
+        if cand.dmPelsWidth == w && cand.dmPelsHeight == h && cand.dmBitsPerPel >= 24 {
+            let take = match matched {
+                None => true,
+                Some(ref prev) => {
+                    let prev_32 = prev.dmBitsPerPel == 32;
+                    let cand_32 = cand.dmBitsPerPel == 32;
+                    let prev_pref = preferred_hz.is_some_and(|hz| prev.dmDisplayFrequency == hz);
+                    let cand_pref = preferred_hz.is_some_and(|hz| cand.dmDisplayFrequency == hz);
+                    (cand_32 && !prev_32)
+                        || (cand_32 == prev_32 && cand_pref && !prev_pref)
+                        || (cand_32 == prev_32
+                            && cand_pref == prev_pref
+                            && cand.dmDisplayFrequency > prev.dmDisplayFrequency
+                            && cand.dmDisplayFrequency <= 144)
+                }
+            };
+            if take {
+                matched = Some(cand);
+            }
+        }
+        if idx > 512 {
+            break;
+        }
+    }
+
+    let mut dm = matched.unwrap_or_else(|| DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        dmPelsWidth: w,
+        dmPelsHeight: h,
+        dmBitsPerPel: 32,
+        dmDisplayFrequency: preferred_hz.unwrap_or(60),
+        dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL,
+        ..Default::default()
+    });
+    dm.dmPelsWidth = w;
+    dm.dmPelsHeight = h;
+    dm.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
+    if dm.dmBitsPerPel >= 24 {
+        dm.dmFields |= DM_BITSPERPEL;
+    }
+    if dm.dmDisplayFrequency >= 24 {
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+
+    let base_flags = if permanent {
+        CDS_UPDATEREGISTRY
+    } else {
+        CDS_TYPE(0)
+    };
+
+    unsafe {
+        let staged = ChangeDisplaySettingsExW(
+            windows::core::PCWSTR(dev_w.as_ptr()),
+            Some(&dm),
+            None,
+            base_flags | CDS_NORESET,
+            None,
+        );
+        if staged == DISP_CHANGE_SUCCESSFUL {
+            let commit = ChangeDisplaySettingsExW(None, None, None, CDS_TYPE(0), None);
+            if commit == DISP_CHANGE_SUCCESSFUL {
+                return DISP_CHANGE_SUCCESSFUL.0;
+            }
+        }
+
+        let direct = ChangeDisplaySettingsExW(
+            windows::core::PCWSTR(dev_w.as_ptr()),
+            Some(&dm),
+            None,
+            base_flags,
+            None,
+        );
+        if direct == DISP_CHANGE_SUCCESSFUL {
+            return DISP_CHANGE_SUCCESSFUL.0;
+        }
+
+        let min_dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            dmPelsWidth: w,
+            dmPelsHeight: h,
+            dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
+            ..Default::default()
+        };
+        ChangeDisplaySettingsExW(
+            windows::core::PCWSTR(dev_w.as_ptr()),
+            Some(&min_dm),
+            None,
+            base_flags,
+            None,
+        )
+        .0
+    }
+}
+
 /// Applies resolution and/or Windows DPI scale to `monitor` (`width == 0 && height == 0` restores original).
 pub fn set_display_resolution(
     mon: &MonitorDescriptor,
@@ -645,9 +1199,7 @@ pub fn set_display_resolution(
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Graphics::Gdi::{
-            CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
-            DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
-            DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsW,
+            DEVMODEW, DISP_CHANGE_SUCCESSFUL, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
         };
 
         let dev_w = encode_utf16_z(&mon.device_name);
@@ -656,25 +1208,15 @@ pub fn set_display_resolution(
         if width == 0 && height == 0 {
             let saved = saved_modes().lock().remove(&mon.device_name);
             if let Some(orig) = saved {
-                let dm = DEVMODEW {
-                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                    dmPelsWidth: orig.width,
-                    dmPelsHeight: orig.height,
-                    dmDisplayFrequency: orig.refresh_rate,
-                    dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
-                    ..Default::default()
-                };
-                let rc = unsafe {
-                    ChangeDisplaySettingsExW(
-                        windows::core::PCWSTR(dev_w.as_ptr()),
-                        Some(&dm),
-                        None,
-                        CDS_TYPE(0),
-                        None,
-                    )
-                };
-                if rc != DISP_CHANGE_SUCCESSFUL {
-                    return Err(format!("还原分辨率失败 (DISP_CHANGE={})", rc.0));
+                let rc = apply_display_mode_robust(
+                    &mon.device_name,
+                    orig.width,
+                    orig.height,
+                    Some(orig.refresh_rate),
+                    false,
+                );
+                if rc != DISP_CHANGE_SUCCESSFUL.0 {
+                    return Err(format!("还原分辨率失败 (DISP_CHANGE={rc})"));
                 }
                 if let Some(orig_dpi) = orig.dpi_scale_percent {
                     let _ = set_windows_dpi_scale(&mon.device_name, orig_dpi);
@@ -732,130 +1274,16 @@ pub fn set_display_resolution(
         let target_w = (width.clamp(800, 7680)) & !1;
         let target_h = (height.clamp(600, 4320)) & !1;
 
-        let apply_mode = |w: u32, h: u32| -> i32 {
-            // Find the exact OS-enumerated DEVMODEW (32bpp + matching/best refresh rate) so GPU
-            // drivers on physical displays never reject bare DM_PELSWIDTH|DM_PELSHEIGHT with code=-1.
-            let mut matched: Option<DEVMODEW> = None;
-            let mut idx = 0u32;
-            loop {
-                let mut cand = DEVMODEW {
-                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                    ..Default::default()
-                };
-                let ok = unsafe {
-                    EnumDisplaySettingsW(
-                        windows::core::PCWSTR(dev_w.as_ptr()),
-                        ENUM_DISPLAY_SETTINGS_MODE(idx),
-                        &mut cand,
-                    )
-                    .as_bool()
-                };
-                if !ok {
-                    break;
-                }
-                idx += 1;
-                if cand.dmPelsWidth == w && cand.dmPelsHeight == h && cand.dmBitsPerPel >= 24 {
-                    let take = match matched {
-                        None => true,
-                        Some(ref prev) => {
-                            let prev_32 = prev.dmBitsPerPel == 32;
-                            let cand_32 = cand.dmBitsPerPel == 32;
-                            (cand_32 && !prev_32)
-                                || (cand_32 == prev_32
-                                    && cand.dmDisplayFrequency > prev.dmDisplayFrequency
-                                    && cand.dmDisplayFrequency <= 144)
-                        }
-                    };
-                    if take {
-                        matched = Some(cand);
-                    }
-                }
-                if idx > 512 {
-                    break;
-                }
-            }
-
-            let mut dm = matched.unwrap_or_else(|| DEVMODEW {
-                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                dmPelsWidth: w,
-                dmPelsHeight: h,
-                dmBitsPerPel: 32,
-                dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL,
-                ..Default::default()
-            });
-            dm.dmPelsWidth = w;
-            dm.dmPelsHeight = h;
-            dm.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
-            if dm.dmBitsPerPel >= 24 {
-                dm.dmFields |= DM_BITSPERPEL;
-            }
-            if dm.dmDisplayFrequency >= 24 {
-                dm.dmFields |= DM_DISPLAYFREQUENCY;
-            }
-
-            let base_flags = if permanent {
-                CDS_UPDATEREGISTRY
-            } else {
-                CDS_TYPE(0)
-            };
-
-            unsafe {
-                // Attempt 1: staged apply + atomic commit (required by multi-monitor & modern WDDM drivers)
-                let staged = ChangeDisplaySettingsExW(
-                    windows::core::PCWSTR(dev_w.as_ptr()),
-                    Some(&dm),
-                    None,
-                    base_flags | CDS_NORESET,
-                    None,
-                );
-                if staged == DISP_CHANGE_SUCCESSFUL {
-                    let commit = ChangeDisplaySettingsExW(None, None, None, CDS_TYPE(0), None);
-                    if commit == DISP_CHANGE_SUCCESSFUL {
-                        return DISP_CHANGE_SUCCESSFUL.0;
-                    }
-                }
-
-                // Attempt 2: direct apply with full matched DEVMODEW
-                let direct = ChangeDisplaySettingsExW(
-                    windows::core::PCWSTR(dev_w.as_ptr()),
-                    Some(&dm),
-                    None,
-                    base_flags,
-                    None,
-                );
-                if direct == DISP_CHANGE_SUCCESSFUL {
-                    return DISP_CHANGE_SUCCESSFUL.0;
-                }
-
-                // Attempt 3: minimal fallback for virtual adapters that reject extra fields
-                let min_dm = DEVMODEW {
-                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                    dmPelsWidth: w,
-                    dmPelsHeight: h,
-                    dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
-                    ..Default::default()
-                };
-                ChangeDisplaySettingsExW(
-                    windows::core::PCWSTR(dev_w.as_ptr()),
-                    Some(&min_dm),
-                    None,
-                    base_flags,
-                    None,
-                )
-                .0
-            }
-        };
-
-        let mut rc = apply_mode(target_w, target_h);
-        // If target is an MttVDD virtual display and mode wasn't pre-listed, inject custom mode & RELOAD!
+        let mut rc = apply_display_mode_robust(&mon.device_name, target_w, target_h, None, permanent);
+        // If target is an MttVDD virtual display and mode wasn't pre-listed, inject custom mode & RELOAD_DRIVER!
         if rc != DISP_CHANGE_SUCCESSFUL.0 && mon.is_virtual && is_vdd_ready() {
             let _guard = vdd_op_lock().lock();
             if write_vdd_settings_and_registry(1, &[(target_w, target_h, mon.refresh_rate.max(60))])
                 .is_ok()
-                && send_mtt_pipe_command("RELOAD")
+                && send_mtt_pipe_command("RELOAD_DRIVER")
             {
-                std::thread::sleep(std::time::Duration::from_millis(350));
-                rc = apply_mode(target_w, target_h);
+                std::thread::sleep(std::time::Duration::from_millis(450));
+                rc = apply_display_mode_robust(&mon.device_name, target_w, target_h, None, permanent);
             }
         }
         if rc != DISP_CHANGE_SUCCESSFUL.0 {
@@ -890,29 +1318,14 @@ pub fn restore_all_temporary_modes() {
     }
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::Graphics::Gdi::{
-            CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
-            DM_PELSWIDTH,
-        };
         for (dev_name, orig) in entries {
-            let dev_w = encode_utf16_z(&dev_name);
-            let dm = DEVMODEW {
-                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                dmPelsWidth: orig.width,
-                dmPelsHeight: orig.height,
-                dmDisplayFrequency: orig.refresh_rate,
-                dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
-                ..Default::default()
-            };
-            unsafe {
-                let _ = ChangeDisplaySettingsExW(
-                    windows::core::PCWSTR(dev_w.as_ptr()),
-                    Some(&dm),
-                    None,
-                    CDS_TYPE(0),
-                    None,
-                );
-            }
+            let _ = apply_display_mode_robust(
+                &dev_name,
+                orig.width,
+                orig.height,
+                Some(orig.refresh_rate),
+                false,
+            );
             if let Some(dpi) = orig.dpi_scale_percent {
                 let _ = set_windows_dpi_scale(&dev_name, dpi);
             }
@@ -941,8 +1354,9 @@ pub fn create_virtual_display(
 
         write_vdd_settings_and_registry(1, &[(w, h, hz)])?;
         ensure_vdd_driver_installed()?;
+        let _ = send_mtt_pipe_command("RELOAD_DRIVER");
+        std::thread::sleep(std::time::Duration::from_millis(160));
         let _ = send_mtt_pipe_command("SETDISPLAYCOUNT 1");
-        let _ = send_mtt_pipe_command("RELOAD");
 
         // Ensure Windows extends desktop onto newly attached virtual output
         #[link(name = "user32")]
@@ -961,7 +1375,7 @@ pub fn create_virtual_display(
         }
 
         let mut found_mon: Option<MonitorDescriptor> = None;
-        for _ in 0..25 {
+        for _ in 0..30 {
             std::thread::sleep(std::time::Duration::from_millis(160));
             let now = list_monitors();
             if let Some(m) = now
@@ -976,7 +1390,12 @@ pub fn create_virtual_display(
         let Some(mon) = found_mon else {
             return Err("虚拟显示器已触发创建，但 Windows 暂未上报新屏幕（请确认已安装服务或以管理员运行）".into());
         };
-        let _ = set_display_resolution(&mon, w, h, None, false, scale_percent);
+        for _ in 0..4 {
+            if set_display_resolution(&mon, w, h, None, true, scale_percent).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
         Ok(mon.id)
     }
     #[cfg(not(target_os = "windows"))]
@@ -986,16 +1405,25 @@ pub fn create_virtual_display(
     }
 }
 
-/// Removes active `MttVDD` virtual displays.
+/// Removes active `MttVDD` virtual displays by disabling `Root\MttVDD` (`DICS_DISABLE`),
+/// cleanly unplugging the virtual display without uninstalling the driver.
 pub fn remove_virtual_display() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let _lock = vdd_op_lock().lock();
-        if is_vdd_ready() {
-            let _ = send_mtt_pipe_command("SETDISPLAYCOUNT 0");
-            std::thread::sleep(std::time::Duration::from_millis(200));
+        match set_existing_mttvdd_device_state(false) {
+            Ok(true) => {
+                for _ in 0..20 {
+                    if !is_vdd_ready() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(e) => Err(e),
         }
-        Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1243,13 +1671,19 @@ mod tests {
         assert!(xml_w11.contains("<count>1</count>"));
         assert!(xml_w11.contains("<g_refresh_rate>120</g_refresh_rate>"));
         assert!(xml_w11.contains("<width>2560</width>"));
+        assert!(xml_w11.contains("<iddcx>"));
         assert!(xml_w11.contains("<D3D12SwapChain>true</D3D12SwapChain>"));
+        assert!(xml_w11.contains("<HardwareCursor>true</HardwareCursor>"));
 
         let xml_w10 = render_vdd_settings_xml_for_build(1, &[(1920, 1080, 60)], 19045);
-        assert!(xml_w10.contains("<D3D12SwapChain>false</D3D12SwapChain>"));
+        assert!(xml_w10.contains("<options>"));
+        assert!(xml_w10.contains("<refresh_rate>30</refresh_rate>"));
+        assert!(!xml_w10.contains("<iddcx>"));
+        assert!(!xml_w10.contains("<D3D12SwapChain>"));
+        assert!(!xml_w10.contains("<colour>"));
 
-        let cmd = encode_mtt_pipe_command_utf16le("RELOAD");
-        assert_eq!(cmd.len(), ("RELOAD".len() + 1) * 2);
+        let cmd = encode_mtt_pipe_command_utf16le("RELOAD_DRIVER");
+        assert_eq!(cmd.len(), ("RELOAD_DRIVER".len() + 1) * 2);
         assert_eq!(&cmd[cmd.len() - 2..], &[0, 0]);
     }
 }

@@ -24,9 +24,25 @@ pub fn clipboard_sequence_number() -> u64 {
     0
 }
 
+fn open_clipboard_with_retry() -> Result<arboard::Clipboard, String> {
+    let mut last_err = String::new();
+    for attempt in 0..6 {
+        match arboard::Clipboard::new() {
+            Ok(cb) => return Ok(cb),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 pub fn read_clipboard_text() -> Result<String, String> {
     let _g = clipboard_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    let mut cb = open_clipboard_with_retry()?;
     match cb.get_text() {
         Ok(t) if t.len() <= MAX_CLIPBOARD_TEXT_BYTES => Ok(t),
         Ok(_) => Ok(String::new()),
@@ -36,14 +52,25 @@ pub fn read_clipboard_text() -> Result<String, String> {
 
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     let _g = clipboard_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    cb.set_text(text.to_owned()).map_err(|e| e.to_string())
+    for attempt in 0..6 {
+        match open_clipboard_with_retry().and_then(|mut cb| {
+            cb.set_text(text.to_owned()).map_err(|e| e.to_string())
+        }) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 5 => {
+                let _ = e;
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 pub fn read_clipboard_snapshot() -> Option<HostClipboardSnapshot> {
     let seq = clipboard_sequence_number();
     let _g = clipboard_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut cb = arboard::Clipboard::new().ok()?;
+    let mut cb = open_clipboard_with_retry().ok()?;
 
     if let Ok(text) = cb.get_text()
         && !text.is_empty()
@@ -104,7 +131,7 @@ pub fn write_clipboard_image_png(png_bytes: &[u8]) -> Result<(), String> {
     let (width, height, rgba) = decode_png_rgba_bounded(png_bytes)
         .ok_or_else(|| "invalid or oversized PNG clipboard payload".to_owned())?;
     let _g = clipboard_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    let mut cb = open_clipboard_with_retry()?;
     cb.set_image(arboard::ImageData {
         width: width as usize,
         height: height as usize,
