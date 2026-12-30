@@ -44,6 +44,8 @@ pub struct AgentConfig {
     pub enable_audio: bool,
     #[serde(default = "default_true")]
     pub auto_virtual_display_on_headless: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
 }
 
 impl AgentConfig {
@@ -66,6 +68,7 @@ impl AgentConfig {
             relay_pubkey_hex: String::new(),
             enable_audio: true,
             auto_virtual_display_on_headless: true,
+            start_minimized: false,
         }
     }
 
@@ -121,6 +124,10 @@ pub fn resolve_data_dir(explicit: Option<&Path>, system_mode: bool) -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
+        // 支持把 deskhub-agent.json 直接放在 exe 同级目录的纯配置文件用法
+        if parent.join("deskhub-agent.json").is_file() {
+            return parent.to_path_buf();
+        }
         let portable = parent.join("data-agent");
         if std::fs::create_dir_all(&portable).is_ok() {
             return portable;
@@ -132,6 +139,10 @@ pub fn resolve_data_dir(explicit: Option<&Path>, system_mode: bool) -> PathBuf {
         return PathBuf::from(local).join("DeskHubAgent");
     }
     PathBuf::from("./data-agent")
+}
+
+pub fn config_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("deskhub-agent.json")
 }
 
 pub fn load_or_init_config(data_dir: &Path) -> Result<AgentConfig, String> {

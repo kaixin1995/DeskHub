@@ -58,33 +58,105 @@ pub struct RelayConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedRelayConfig {
-    access_key: String,
+#[serde(rename_all = "camelCase")]
+pub struct RelayFileConfig {
+    #[serde(default = "default_node_name")]
+    pub node_name: String,
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    #[serde(default = "default_relay_port")]
+    pub port: u16,
+    #[serde(default, alias = "access_key")]
+    pub access_key: String,
+    #[serde(default)]
+    pub public_ws_url: String,
+    #[serde(default = "default_true")]
+    pub enable_stun: bool,
+}
+
+fn default_node_name() -> String {
+    "DeskHub 自建中继".to_owned()
+}
+
+fn default_bind() -> String {
+    "0.0.0.0".to_owned()
+}
+
+fn default_relay_port() -> u16 {
+    kuku_proto::RELAY_DEFAULT_NODE_PORT
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn generate_strong_access_key() -> String {
+    let mut rnd = [0u8; 18];
+    rand::rngs::OsRng.fill_bytes(&mut rnd);
+    base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, rnd)
+}
+
+/// Loads `deskhub-relay.json` (auto-migrating legacy `relay.json`) or creates a ready-to-use
+/// default config file with a cryptographically random Access Key.
+pub fn load_or_init_relay_file_config(data_dir: &Path) -> Result<(RelayFileConfig, PathBuf), String> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("无法创建中继数据目录 {}: {e}", data_dir.display()))?;
+    let cfg_path = data_dir.join("deskhub-relay.json");
+    let legacy_path = data_dir.join("relay.json");
+
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path)
+        && let Ok(mut parsed) = serde_json::from_str::<RelayFileConfig>(&raw)
+    {
+        let mut dirty = false;
+        if parsed.bind.trim().is_empty() {
+            parsed.bind = default_bind();
+            dirty = true;
+        }
+        if parsed.port == 0 {
+            parsed.port = default_relay_port();
+            dirty = true;
+        }
+        if parsed.node_name.trim().is_empty() {
+            parsed.node_name = default_node_name();
+            dirty = true;
+        }
+        if validate_self_hosted_access_key(Some(&parsed.access_key)).is_err() {
+            parsed.access_key = generate_strong_access_key();
+            dirty = true;
+        }
+        if dirty && let Ok(json) = serde_json::to_string_pretty(&parsed) {
+            let _ = std::fs::write(&cfg_path, json);
+        }
+        return Ok((parsed, cfg_path));
+    }
+
+    // Migrate legacy `relay.json` key if present so existing deployments keep the same Access Key.
+    let migrated_key = std::fs::read_to_string(&legacy_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<RelayFileConfig>(&raw).ok())
+        .and_then(|p| validate_self_hosted_access_key(Some(&p.access_key)).ok());
+
+    let cfg = RelayFileConfig {
+        node_name: default_node_name(),
+        bind: default_bind(),
+        port: default_relay_port(),
+        access_key: migrated_key.unwrap_or_else(generate_strong_access_key),
+        public_ws_url: String::new(),
+        enable_stun: true,
+    };
+    let json = serde_json::to_string_pretty(&cfg)
+        .map_err(|e| format!("序列化 deskhub-relay.json 失败: {e}"))?;
+    std::fs::write(&cfg_path, json)
+        .map_err(|e| format!("写入 {} 失败: {e}", cfg_path.display()))?;
+    Ok((cfg, cfg_path))
 }
 
 pub fn load_or_create_access_key(data_dir: &Path, explicit_key: Option<&str>) -> Result<String, String> {
     if let Some(raw) = explicit_key.map(str::trim).filter(|s| !s.is_empty()) {
         return validate_self_hosted_access_key(Some(raw));
     }
-    std::fs::create_dir_all(data_dir)
-        .map_err(|e| format!("无法创建中继数据目录 {}: {e}", data_dir.display()))?;
-    let cfg_path = data_dir.join("relay.json");
-    if let Ok(raw) = std::fs::read_to_string(&cfg_path)
-        && let Ok(parsed) = serde_json::from_str::<PersistedRelayConfig>(&raw)
-        && let Ok(valid) = validate_self_hosted_access_key(Some(&parsed.access_key))
-    {
-        return Ok(valid);
-    }
-    let mut rnd = [0u8; 18];
-    rand::rngs::OsRng.fill_bytes(&mut rnd);
-    let generated = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, rnd);
-    let persisted = PersistedRelayConfig {
-        access_key: generated.clone(),
-    };
-    let json = serde_json::to_string_pretty(&persisted)
-        .map_err(|e| format!("序列化 relay.json 失败: {e}"))?;
-    let _ = std::fs::write(&cfg_path, json);
-    Ok(generated)
+    let (cfg, _) = load_or_init_relay_file_config(data_dir)?;
+    validate_self_hosted_access_key(Some(&cfg.access_key))
 }
 
 pub fn load_or_create_node_identity(data_dir: &Path) -> Result<(SigningKey, String), String> {

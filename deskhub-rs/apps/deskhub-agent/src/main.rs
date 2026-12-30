@@ -31,8 +31,9 @@ fn attach_parent_console_if_available() {}
 
 #[cfg(target_os = "windows")]
 fn acquire_tray_single_instance_mutex() -> bool {
-    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
     use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
     use windows::core::PCWSTR;
     let name: Vec<u16> = "Local\\DeskHubAgent_Tray_SingleInstance_v1\0"
         .encode_utf16()
@@ -41,8 +42,43 @@ fn acquire_tray_single_instance_mutex() -> bool {
         let Ok(_h) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else {
             return true;
         };
-        GetLastError() != ERROR_ALREADY_EXISTS
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Wake the already-running tray window instead of silently disappearing
+            let cls: Vec<u16> = "DeskHubAgentTrayWndClass\0".encode_utf16().collect();
+            if let Ok(existing) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
+                && !existing.0.is_null()
+            {
+                let _ = PostMessageW(Some(existing), WM_APP + 11, WPARAM(0), LPARAM(0));
+            }
+            return false;
+        }
+        true
     }
+}
+
+fn install_crash_log_hook(data_dir: PathBuf) {
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let log_path = data_dir.join("crash.log");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let msg = format!(
+            "[{}] panic at {}: {}\n",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            loc,
+            info
+        );
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+    }));
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -241,6 +277,7 @@ fn main() -> ExitCode {
 
     let system_mode = args.service_mode || args.worker_mode;
     let data_dir = resolve_data_dir(args.data_dir.as_deref(), system_mode);
+    install_crash_log_hook(data_dir.clone());
 
     if let Err(e) = apply_cli_overrides(&data_dir, &args) {
         eprintln!("应用参数失败: {e}");
@@ -355,11 +392,15 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Default: Native Windows Tray + Settings GUI
+    // Default: Native Windows Tray + Clean Minimal Settings Card
     if !acquire_tray_single_instance_mutex() {
         return ExitCode::SUCCESS;
     }
-    if let Err(e) = tray_ui::run_native_tray_app(data_dir, args.hidden) {
+    let start_hidden = args.hidden
+        || load_or_init_config(&data_dir)
+            .map(|c| c.start_minimized)
+            .unwrap_or(false);
+    if let Err(e) = tray_ui::run_native_tray_app(data_dir, start_hidden) {
         attach_parent_console_if_available();
         eprintln!("托盘界面启动失败: {e}");
         return ExitCode::FAILURE;

@@ -1019,6 +1019,7 @@ version = "2.0.0"
 dependencies = [
  "arboard",
  "deskhub-relay",
+ "embed-resource",
  "kuku-proto",
  "kuku-remote",
  "parking_lot",
@@ -1128,6 +1129,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "ed25519-dalek",
+ "embed-resource",
  "futures-util",
  "kuku-proto",
  "kuku-remote",
@@ -1140,6 +1142,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows 0.62.2",
 ]
 
 [[package]]
