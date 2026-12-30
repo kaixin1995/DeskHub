@@ -1,0 +1,17 @@
+.vs/
+.vscode/
+.idea/
+*.db
+*.db-wal
+*.db-shm
+*.rdpbackup
+/reference-projects/
+
+# Rust / Tauri workspace build artifacts
+deskhub-rs/target/
+deskhub-rs/vcpkg_installed/
+deskhub-rs/apps/deskhub-tauri/web/node_modules/
+deskhub-rs/apps/deskhub-tauri/web/dist/
+deskhub-rs/apps/deskhub-tauri/src-tauri/target/
+deskhub-rs/apps/deskhub-tauri/src-tauri/gen/
+!deskhub-rs/tests/fixtures/*.db

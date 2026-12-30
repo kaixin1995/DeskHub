@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# 静态链接 MSVC CRT（/MT），与 vcpkg x64-windows-static 匹配，彻底消灭 vcruntime140*.dll 等全部外部 DLL，实现单文件 exe 发布
+rustflags = ["-C", "target-feature=+crt-static"]

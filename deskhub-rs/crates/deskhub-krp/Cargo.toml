@@ -1,0 +1,19 @@
+[package]
+name = "deskhub-krp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# 铁律 #1 + §8.1：严禁引入 tauri；直接消费上游 kuku-remote/crate 且强制关闭 cloud 与 piv 特性
+kuku-remote = { path = "../../../reference-projects/kuku-remote/crate", default-features = false }
+kuku-proto = { git = "https://github.com/kukuvm/kuku-proto.git", branch = "main" }
+arboard.workspace = true
+base64.workspace = true
+parking_lot.workspace = true
+png.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

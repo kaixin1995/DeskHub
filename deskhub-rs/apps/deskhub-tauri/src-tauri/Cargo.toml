@@ -1,0 +1,42 @@
+[package]
+name = "deskhub-tauri"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "deskhub_tauri_lib"
+crate-type = ["rlib"]
+
+[features]
+# 默认启用 custom-protocol，确保 `cargo build --release -p deskhub-tauri` 与 CI 产出的 exe 始终内嵌 web/dist；
+# 如需 Vite 热重载开发模式（连接 http://localhost:1420），请使用 `--no-default-features`。
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+flate2.workspace = true
+tauri-build.workspace = true
+
+[dependencies]
+deskhub-ai.workspace = true
+deskhub-domain.workspace = true
+deskhub-import-export.workspace = true
+deskhub-krp.workspace = true
+deskhub-rdp.workspace = true
+deskhub-ssh.workspace = true
+deskhub-storage.workspace = true
+deskhub-runtime.workspace = true
+deskhub-web.workspace = true
+deskhub-win32.workspace = true
+base64.workspace = true
+chrono.workspace = true
+global-hotkey.workspace = true
+rfd.workspace = true
+tauri.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

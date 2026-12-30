@@ -1,0 +1,276 @@
+name: DeskHub Release
+
+# 仅在推送 v* 标签时自动触发编译与 GitHub Release 发布；普通提交绝不触发发布。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "手动发布标签名（例如 v2.0.0；留空则使用当前 ref）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  KUKU_REMOTE_REF: v0.1.9.057
+
+jobs:
+  build-windows:
+    name: Build Single-File Windows x64 Binaries
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: deskhub-rs
+
+    steps:
+      - name: Checkout DeskHub
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned kuku-remote engine (${{ env.KUKU_REMOTE_REF }})
+        uses: actions/checkout@v4
+        with:
+          repository: KUkuvm/kuku-remote
+          ref: ${{ env.KUKU_REMOTE_REF }}
+          path: reference-projects/kuku-remote
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: deskhub-rs -> target
+
+      - name: Setup pnpm & Node.js
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: deskhub-rs/apps/deskhub-tauri/web/pnpm-lock.yaml
+
+      - name: Cache vcpkg static FreeRDP 3 (x64-windows-static)
+        id: cache-vcpkg
+        uses: actions/cache@v4
+        with:
+          path: deskhub-rs/vcpkg_installed/x64-windows-static
+          key: vcpkg-static-freerdp3-${{ runner.os }}-${{ hashFiles('deskhub-rs/vcpkg.json') }}-v1
+
+      - name: Install FreeRDP 3 static libraries via vcpkg manifest
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+        run: |
+          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT -and (Test-Path (Join-Path $env:VCPKG_INSTALLATION_ROOT "vcpkg.exe"))) {
+            Join-Path $env:VCPKG_INSTALLATION_ROOT "vcpkg.exe"
+          } else {
+            (Get-Command vcpkg -ErrorAction Stop).Source
+          }
+          & $vcpkg install --triplet x64-windows-static
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify FreeRDP 3 static libs exist
+        run: |
+          if (-not (Test-Path "vcpkg_installed/x64-windows-static/lib/freerdp3.lib")) {
+            Write-Error "Missing static FreeRDP 3 library — refusing stub Release build!"
+            exit 1
+          }
+
+      - name: Build React 19 + Tailwind 4 frontend
+        run: |
+          pnpm --dir apps/deskhub-tauri/web install --frozen-lockfile
+          pnpm --dir apps/deskhub-tauri/web build
+
+      - name: Pre-release Iron Rules, Clippy & Test Gate
+        run: |
+          foreach ($pkg in @("deskhub-runtime", "deskhub-agent", "deskhub-relay")) {
+            $tree = cargo tree -p $pkg
+            if ($tree -match '\b(tauri|wry|tao)\b') {
+              Write-Error "IRON RULE #1 VIOLATION in $pkg"
+              exit 1
+            }
+          }
+          foreach ($pkg in @("deskhub-krp", "deskhub-agent")) {
+            $features = cargo tree -p $pkg -e features
+            if ($features -match 'kuku-remote feature "(cloud|piv)"') {
+              Write-Error "KRP ZERO-CLOUD VIOLATION in $pkg"
+              exit 1
+            }
+          }
+          cargo clippy --workspace --all-targets --no-deps -- -D warnings
+          cargo test --workspace
+
+      - name: Build single-file Release executables (DeskHub, Agent, Relay)
+        run: cargo build --release -p deskhub-tauri -p deskhub-agent -p deskhub-relay
+
+      - name: Stage Windows release assets & audit PE zero-external-DLL imports
+        run: |
+          $out = "target/release-assets"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "target/release/deskhub-tauri.exe" "$out/DeskHub-Windows-x64.exe" -Force
+          Copy-Item "target/release/deskhub-agent.exe" "$out/deskhub-agent-Windows-x64.exe" -Force
+          Copy-Item "target/release/deskhub-relay.exe" "$out/deskhub-relay-Windows-x64.exe" -Force
+
+          python -c '
+          import struct, sys
+          forbidden_substrings = ("freerdp", "winpr", "vcruntime", "msvcp", "libcrypto", "libssl", "zlib", "cjson")
+          def list_imports(path):
+              with open(path, "rb") as f:
+                  data = f.read()
+              pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+              num_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+              opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+              opt_off = pe_off + 24
+              magic = struct.unpack_from("<H", data, opt_off)[0]
+              dd_off = opt_off + (112 if magic == 0x20B else 96)
+              imp_rva = struct.unpack_from("<I", data, dd_off + 8)[0]
+              sec_off = opt_off + opt_sz
+              secs = []
+              for i in range(num_sec):
+                  s = sec_off + i * 40
+                  vsz, vrva, rsz, rptr = struct.unpack_from("<IIII", data, s + 8)
+                  secs.append((vrva, max(vsz, rsz), rptr))
+              def rva_to_off(rva):
+                  for vrva, sz, rptr in secs:
+                      if vrva <= rva < vrva + sz:
+                          return rptr + (rva - vrva)
+                  return None
+              off = rva_to_off(imp_rva)
+              dlls = []
+              while off is not None:
+                  ilt, ts, fc, name_rva, iat = struct.unpack_from("<IIIII", data, off)
+                  if name_rva == 0:
+                      break
+                  noff = rva_to_off(name_rva)
+                  end = data.index(b"\0", noff)
+                  dlls.append(data[noff:end].decode("ascii", "replace"))
+                  off += 20
+              return sorted(set(dlls))
+
+          for exe in [
+              "target/release-assets/DeskHub-Windows-x64.exe",
+              "target/release-assets/deskhub-agent-Windows-x64.exe",
+              "target/release-assets/deskhub-relay-Windows-x64.exe",
+          ]:
+              dlls = list_imports(exe)
+              bad = [d for d in dlls if any(sub in d.lower() for sub in forbidden_substrings)]
+              print(f"{exe}: {len(dlls)} DLLs")
+              if bad:
+                  print(f"ERROR: unexpected non-system DLL imports in {exe}: {bad}", file=sys.stderr)
+                  sys.exit(1)
+          '
+          Get-ChildItem $out | Format-Table Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}}
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: deskhub-rs/target/release-assets/*
+
+  build-linux-relay:
+    name: Build Linux x86_64 Self-Hosted Relay
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deskhub-rs
+
+    steps:
+      - name: Checkout DeskHub
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned kuku-remote engine (${{ env.KUKU_REMOTE_REF }})
+        uses: actions/checkout@v4
+        with:
+          repository: KUkuvm/kuku-remote
+          ref: ${{ env.KUKU_REMOTE_REF }}
+          path: reference-projects/kuku-remote
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: deskhub-rs -> target
+
+      - name: Build Linux Release deskhub-relay
+        run: |
+          cargo build --release -p deskhub-relay
+          mkdir -p target/release-assets
+          cp target/release/deskhub-relay target/release-assets/deskhub-relay-Linux-x86_64
+          chmod +x target/release-assets/deskhub-relay-Linux-x86_64
+          ls -lh target/release-assets/deskhub-relay-Linux-x86_64
+
+      - name: Upload Linux relay release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: deskhub-rs/target/release-assets/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux-relay]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum DeskHub-Windows-x64.exe deskhub-agent-Windows-x64.exe deskhub-relay-Windows-x64.exe deskhub-relay-Linux-x86_64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *)
+              echo "ERROR: Release tag must start with 'v' (e.g. v2.0.0), got '$TAG'." >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Release to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: DeskHub ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## DeskHub ${{ steps.meta.outputs.tag }} 单文件发布产物
+
+            | 文件 | 适用平台 | 说明 |
+            | :--- | :--- | :--- |
+            | `DeskHub-Windows-x64.exe` | Windows 10/11 x64 | 主控端工作台（RDP / SSH+SFTP+AI / KRP / 内置 Web 工作台，全静态零外部 DLL） |
+            | `deskhub-agent-Windows-x64.exe` | Windows 10/11 x64 | 轻量化 Windows 专属被控端（零 WebView2、零官方云、Win10/Win11 离线虚拟屏、一键系统服务） |
+            | `deskhub-relay-Windows-x64.exe` | Windows x64 | 自建端到端加密中继与 STUN 穿透服务端（单文件零数据库） |
+            | `deskhub-relay-Linux-x86_64` | Linux x86_64 | Linux 服务器版自建中继与 STUN 穿透服务端（单文件零数据库） |
+            | `SHA256SUMS.txt` | All | 全部产物 SHA-256 校验值 |
+          files: |
+            dist/DeskHub-Windows-x64.exe
+            dist/deskhub-agent-Windows-x64.exe
+            dist/deskhub-relay-Windows-x64.exe
+            dist/deskhub-relay-Linux-x86_64
+            dist/SHA256SUMS.txt

@@ -1,0 +1,24 @@
+[package]
+name = "deskhub-runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+deskhub-domain.workspace = true
+deskhub-storage.workspace = true
+deskhub-import-export.workspace = true
+deskhub-win32.workspace = true
+deskhub-rdp.workspace = true
+deskhub-ssh.workspace = true
+deskhub-krp.workspace = true
+deskhub-ai.workspace = true
+arboard.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

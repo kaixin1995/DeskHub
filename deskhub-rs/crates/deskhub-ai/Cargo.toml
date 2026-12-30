@@ -1,0 +1,21 @@
+[package]
+name = "deskhub-ai"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+deskhub-ssh.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+sha2.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true

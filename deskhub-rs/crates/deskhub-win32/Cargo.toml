@@ -1,0 +1,9 @@
+[package]
+name = "deskhub-win32"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+windows.workspace = true

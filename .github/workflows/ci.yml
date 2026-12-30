@@ -1,0 +1,155 @@
+name: DeskHub CI
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+  pull_request:
+    branches: ["main"]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  KUKU_REMOTE_REF: v0.1.9.057
+
+jobs:
+  verify-windows:
+    name: Verify & Test (Windows x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: deskhub-rs
+
+    steps:
+      - name: Checkout DeskHub
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned kuku-remote engine (${{ env.KUKU_REMOTE_REF }})
+        uses: actions/checkout@v4
+        with:
+          repository: KUkuvm/kuku-remote
+          ref: ${{ env.KUKU_REMOTE_REF }}
+          path: reference-projects/kuku-remote
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: deskhub-rs -> target
+
+      - name: Setup pnpm & Node.js
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: deskhub-rs/apps/deskhub-tauri/web/pnpm-lock.yaml
+
+      - name: Cache vcpkg static FreeRDP 3 (x64-windows-static)
+        id: cache-vcpkg
+        uses: actions/cache@v4
+        with:
+          path: deskhub-rs/vcpkg_installed/x64-windows-static
+          key: vcpkg-static-freerdp3-${{ runner.os }}-${{ hashFiles('deskhub-rs/vcpkg.json') }}-v1
+
+      - name: Install FreeRDP 3 static libraries via vcpkg manifest
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+        run: |
+          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT -and (Test-Path (Join-Path $env:VCPKG_INSTALLATION_ROOT "vcpkg.exe"))) {
+            Join-Path $env:VCPKG_INSTALLATION_ROOT "vcpkg.exe"
+          } else {
+            (Get-Command vcpkg -ErrorAction Stop).Source
+          }
+          & $vcpkg install --triplet x64-windows-static
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify FreeRDP 3 static libs exist
+        run: |
+          if (-not (Test-Path "vcpkg_installed/x64-windows-static/lib/freerdp3.lib")) {
+            Write-Error "Missing static FreeRDP 3 library (vcpkg_installed/x64-windows-static/lib/freerdp3.lib)"
+            exit 1
+          }
+
+      - name: Build React 19 + Tailwind 4 frontend
+        run: |
+          pnpm --dir apps/deskhub-tauri/web install --frozen-lockfile
+          pnpm --dir apps/deskhub-tauri/web build
+
+      - name: Enforce Iron Rule #1 (Zero Tauri/Wry/Tao in core crates, agent, relay)
+        run: |
+          foreach ($pkg in @("deskhub-runtime", "deskhub-agent", "deskhub-relay")) {
+            $tree = cargo tree -p $pkg
+            if ($tree -match '\b(tauri|wry|tao)\b') {
+              Write-Error "IRON RULE #1 VIOLATION: $pkg depends on tauri/wry/tao!"
+              exit 1
+            }
+          }
+          Write-Host "Iron Rule #1 PASSED."
+
+      - name: Enforce KRP Zero-Cloud Gate (cloud & piv disabled)
+        run: |
+          foreach ($pkg in @("deskhub-krp", "deskhub-agent")) {
+            $features = cargo tree -p $pkg -e features
+            if ($features -match 'kuku-remote feature "(cloud|piv)"') {
+              Write-Error "KRP ZERO-CLOUD VIOLATION in ${pkg}: cloud or piv feature is enabled!"
+              exit 1
+            }
+          }
+          Write-Host "KRP Zero-Cloud Gate PASSED."
+
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
+
+      - name: Run full Rust workspace test suite
+        run: cargo test --workspace
+
+  verify-relay-linux:
+    name: Verify Self-Hosted Relay (Linux x86_64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deskhub-rs
+
+    steps:
+      - name: Checkout DeskHub
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned kuku-remote engine (${{ env.KUKU_REMOTE_REF }})
+        uses: actions/checkout@v4
+        with:
+          repository: KUkuvm/kuku-remote
+          ref: ${{ env.KUKU_REMOTE_REF }}
+          path: reference-projects/kuku-remote
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: deskhub-rs -> target
+
+      - name: Clippy & test deskhub-relay on Linux
+        run: |
+          cargo clippy -p deskhub-relay --bins --lib --no-deps -- -D warnings
+          cargo test -p deskhub-relay
